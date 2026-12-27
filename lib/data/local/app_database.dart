@@ -1,0 +1,171 @@
+import 'dart:io';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+
+class AppDatabase {
+  AppDatabase._();
+
+  static final AppDatabase instance = AppDatabase._();
+
+  static const int schemaVersion = 1;
+  static const String dbFileName = 'woodquill.db';
+
+  Database? _db;
+  String? _customPath;
+
+  /// Allows injecting an in-memory or temp path for automated unit tests.
+  Future<void> configureForTest(String dbPath) async {
+    await close();
+    _customPath = dbPath;
+  }
+
+  Future<String> getDatabasePath() async {
+    if (_customPath != null) return _customPath!;
+    final dir = await getApplicationDocumentsDirectory();
+    final dbDir = Directory(p.join(dir.path, 'woodquill_data'));
+    if (!await dbDir.exists()) {
+      await dbDir.create(recursive: true);
+    }
+    return p.join(dbDir.path, dbFileName);
+  }
+
+  Future<Database> get database async {
+    if (_db != null && _db!.isOpen) return _db!;
+    final path = await getDatabasePath();
+    _db = await openDatabase(
+      path,
+      version: schemaVersion,
+      onConfigure: (db) async {
+        await db.execute('PRAGMA foreign_keys = ON');
+      },
+      onCreate: (db, version) async {
+        await _createSchema(db);
+      },
+    );
+    return _db!;
+  }
+
+  Future<void> close() async {
+    if (_db != null && _db!.isOpen) {
+      await _db!.close();
+    }
+    _db = null;
+  }
+
+  Future<void> _createSchema(Database db) async {
+    await db.execute('''
+      CREATE TABLE books (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        author_name TEXT NOT NULL DEFAULT '',
+        synopsis TEXT NOT NULL DEFAULT '',
+        serial_status TEXT NOT NULL DEFAULT 'ongoing',
+        cover_color_hex TEXT NOT NULL DEFAULT '#94A8BA',
+        cover_title_color_hex TEXT NOT NULL DEFAULT '#FAF6F0',
+        show_title_on_cover INTEGER NOT NULL DEFAULT 1,
+        full_cover_image_path TEXT,
+        cover_layers_json TEXT NOT NULL DEFAULT '[]',
+        cover_snapshot_path TEXT,
+        default_font_family TEXT NOT NULL DEFAULT 'sans',
+        default_font_size REAL NOT NULL DEFAULT 16.5,
+        total_word_count INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE volumes (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE chapters (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        volume_id TEXT,
+        title TEXT NOT NULL,
+        content_delta_json TEXT NOT NULL,
+        plain_text TEXT NOT NULL DEFAULT '',
+        word_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'draft',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+        FOREIGN KEY (volume_id) REFERENCES volumes(id) ON DELETE SET NULL
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE codex_entries (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subtitle TEXT NOT NULL DEFAULT '',
+        attributes_json TEXT NOT NULL DEFAULT '[]',
+        content_delta_json TEXT NOT NULL,
+        plain_text TEXT NOT NULL DEFAULT '',
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE chapter_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chapter_id TEXT NOT NULL,
+        content_delta_json TEXT NOT NULL,
+        plain_text TEXT NOT NULL DEFAULT '',
+        word_count INTEGER NOT NULL DEFAULT 0,
+        trigger_type TEXT NOT NULL DEFAULT 'auto',
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE writing_daily_stats (
+        date_book_key TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        date_str TEXT NOT NULL,
+        net_words INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE quick_notes (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        tag TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+
+    await db.execute(
+      'CREATE INDEX idx_chapters_book_order ON chapters(book_id, is_deleted, sort_order);',
+    );
+    await db.execute(
+      'CREATE INDEX idx_codex_book_cat ON codex_entries(book_id, category, is_pinned);',
+    );
+    await db.execute(
+      'CREATE INDEX idx_snapshots_chapter ON chapter_snapshots(chapter_id, created_at DESC);',
+    );
+  }
+}
