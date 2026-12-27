@@ -133,13 +133,15 @@ erDiagram
 
     BOOKS {
         string id PK "UUID"
-        string title "书名"
+        string title "书名 (如 海边邮局的信)"
         string author_name "署名/笔名"
         string synopsis "作品简介"
-        string cover_color_hex "矿物封面色值"
-        string cover_image_path "可选自定义封面路径"
-        string default_font_family "默认字体 (serif/kai/sans)"
-        real default_font_size "默认字号 (如 17.0)"
+        string serial_status "ongoing | completed | draft (供书架胶囊筛选)"
+        string cover_color_hex "莫兰迪封面底色 (如 #94A8BA)"
+        string cover_sticker_key "现代生活微插画标识 (sea_window | vinyl | coffee | soda ...)"
+        string cover_image_path "可选自定义相册封面路径"
+        string default_font_family "默认字体 (sans/serif/kai)"
+        real default_font_size "默认字号 (如 16.0)"
         int total_word_count "全书正文总字数缓存"
         int sort_order "书架排序权重"
         boolean is_archived "是否归档/移入回收站"
@@ -150,7 +152,7 @@ erDiagram
     VOLUMES {
         string id PK "UUID"
         string book_id FK
-        string title "卷名 (如 第一卷·风起青萍)"
+        string title "分部/分卷名 (如 Part 1 · 梅雨季的来信)"
         string summary "本卷大纲摘要"
         int sort_order "卷排序索引"
         datetime created_at
@@ -174,9 +176,9 @@ erDiagram
         string id PK "UUID"
         string book_id FK
         string category "character | world | location | item | outline | note"
-        string title "词条名称 (如 沈知秋 / 青木剑宗)"
-        string subtitle "一句话标签 (如 男主·北境旧部)"
-        text attributes_json "结构化键值对 JSON ([{key:年龄,val:24},...])"
+        string title "词条名称 (如 林夏 / 街角木质咖啡馆)"
+        string subtitle "一句话标签 (如 23岁·独立插画师)"
+        text attributes_json "轻量胶囊标签键值对 JSON ([{key:性格,val:慢热温柔},...])"
         text tags_json "检索标签数组 JSON"
         text content_delta_json "详细设定富文本 Delta JSON"
         text plain_text "冗余纯文本"
@@ -207,9 +209,9 @@ erDiagram
 1. **`content_delta_json`**：存储 `flutter_quill` 标准 Delta 数组，例如：
    ```json
    [
-     {"insert": "沈知秋握紧了手中的"},
-     {"insert": "青木剑", "attributes": {"bold": true, "color": "#B84A39"}},
-     {"insert": "，目光沉静如水。\n"}
+     {"insert": "推开街角那扇有些年头的木门，"},
+     {"insert": "风铃轻响了一声", "attributes": {"bold": true, "color": "#C96F53"}},
+     {"insert": "，空气里混杂着烘焙咖啡豆的香气。\n"}
    ]
    ```
    它无损记录每一个字词的**加粗、斜体、墨色、字号、字体**，体积小且解析极快。
