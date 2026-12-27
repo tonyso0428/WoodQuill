@@ -3,6 +3,11 @@
 > **像在周末午后阳光斜照的浅橡木书桌上，翻开一本圆角奶油纸手账，安静写下属于自己的故事。**  
 > 一款面向年轻创作者的**现代简约温馨 · 生活艺术文具风**个人小说与故事写作空间（Android `.apk` / Flutter 3）。
 
+## 立即下载体验（Android APK v1.0.0）
+
+- **[点击直接下载 WoodQuill-v1.0.0-arm64-v8a.apk（52 MB，推荐绝大多数现代安卓手机/平板）](https://github.com/tonyso0428/WoodQuill/raw/main/releases/WoodQuill-v1.0.0-arm64-v8a.apk)**
+- **最低系统要求**：Android 7.0 (API 24) 及以上，全离线运行、免注册登录，内置开源中文字体（霞鹜文楷 + 思源宋体）。
+
 ---
 
 ## 核心特性概览
