@@ -137,9 +137,12 @@ erDiagram
         string author_name "署名/笔名"
         string synopsis "作品简介"
         string serial_status "ongoing | completed | draft (供书架胶囊筛选)"
-        string cover_color_hex "莫兰迪封面底色 (如 #94A8BA)"
-        string cover_sticker_key "现代生活微插画标识 (sea_window | vinyl | coffee | soda ...)"
-        string cover_image_path "可选自定义相册封面路径"
+        string cover_color_hex "自定义纯色封面底色 Hex (默认纯色模式)"
+        string cover_title_color_hex "封面标题文字颜色 Hex"
+        boolean show_title_on_cover "是否在封面上显示书名标题"
+        string full_cover_image_path "可选：整张替换封面图本地路径"
+        text cover_layers_json "可选：PPT式多图自由拼贴图层数组 JSON (坐标/缩放/旋转/层级)"
+        string cover_snapshot_path "RepaintBoundary 渲染缓存缩略图 (保障书架120fps丝滑滚动)"
         string default_font_family "默认字体 (sans/serif/kai)"
         real default_font_size "默认字号 (如 16.0)"
         int total_word_count "全书正文总字数缓存"
@@ -284,6 +287,32 @@ sequenceDiagram
    - 导出完成后弹出底部温润卡片，提供两个直接动作：
      1. **「保存至手机本地目录」**（调用系统 SAF 文件选择器存入 `Downloads` 或指定文档目录）；
      2. **「直接分享/发送」**（调用 Android 原生 Share Sheet 一键发往微信、QQ、邮件或网盘）。
+
+### 5.3 PPT 式多图层自由封面画布引擎（Freeform CoverCanvas Engine）
+
+为完美支持“初始仅纯色书皮+标题 $\rightarrow$ 可自由取色 $\rightarrow$ 可上传整张封面取代 $\rightarrow$ 可像做 PPT 一样添加多张图片自由缩放/移动/旋转”的体验，封面画布固定采用标准书籍比例 `3 : 4`（例如逻辑基准视口 `300 x 400`），并分层渲染：
+
+1. **三层渲染栈（`Stack` + `ClipRRect`）**：
+   - **底层（Background Layer）**：若 `full_cover_image_path` 存在则 `BoxFit.cover` 铺满整张自定义封面图；否则渲染用户通过全色域取色器选定的 `cover_color_hex` 纯色书皮（配微纸纹质感）。
+   - **中间层（Freeform Image Layers — PPT 自由图片层）**：遍历反序列化 `cover_layers_json`，每个元素结构如下：
+     ```json
+     {
+       "id": "layer_01",
+       "imagePath": "/data/.../book_assets/sticker_01.png",
+       "normX": 0.52,
+       "normY": 0.60,
+       "scale": 1.25,
+       "rotationRad": -0.18,
+       "zIndex": 1
+     }
+     ```
+     - **归一化相对坐标 (`normX`, `normY` $\in [0.0, 1.0]$)**：确保无论是在手机小书架缩略图、平板大书架还是封面全屏编辑画布中，所有贴图的位置与比例都 **100% 像素级等比对齐**。
+     - **双操作交互支持**：编辑态下既支持**双指手势 (`GestureDetector.onScaleUpdate`)** 同时捏合缩放、旋转与拖拽平移，也提供选中虚线框 + **右下角拖拽缩放/旋转控制柄（PPT Control Handle）** + **右上角快捷删除/置顶按钮**，单手也能精准微调！
+   - **顶层（Typography Title Layer）**：若 `show_title_on_cover == true`，渲染书籍标题（支持自定义字色与位置微调）。
+
+2. **双态持久化（无损 JSON + 离屏缓存 PNG）**：
+   - 点击保存封面时，一方面将 `cover_layers_json` 完整存入 SQLite `books` 表（支持日后随时打开封面像改 PPT 源文件一样继续挪动图片）；
+   - 另一方面通过 `RepaintBoundary` 导出 `cover_snapshot_path` 高清缩略图缓存——书架列表直接展示单张合并缓存图，即使书架上有 100 本各含 10 个图层的书，滑动依然稳定满帧 `120 FPS`，且汇出 `.pdf` / `.docx` 时可直接将该封面作为全书扉页！
 
 ---
 
