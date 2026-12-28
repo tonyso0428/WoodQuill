@@ -114,3 +114,15 @@ final chapterVersionsProvider =
   ref.watch(dataRefreshTickProvider);
   return ref.watch(repositoryProvider).getChapterVersions(chapterId);
 });
+
+final characterRelationsProvider =
+    FutureProvider.family<List<CharacterRelation>, String>((ref, bookId) async {
+  ref.watch(dataRefreshTickProvider);
+  return ref.watch(repositoryProvider).getCharacterRelations(bookId);
+});
+
+final entryRelationsProvider =
+    FutureProvider.family<List<CharacterRelation>, String>((ref, entryId) async {
+  ref.watch(dataRefreshTickProvider);
+  return ref.watch(repositoryProvider).getRelationsForEntry(entryId);
+});

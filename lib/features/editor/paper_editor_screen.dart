@@ -8,6 +8,8 @@ import '../../core/utils/cjk_word_counter.dart';
 import '../../domain/models/entities.dart';
 import '../../domain/models/rich_text_models.dart';
 import '../../providers/app_providers.dart';
+import '../search/global_search_screen.dart';
+import 'editor_selection_menu.dart';
 import 'editor_side_panel.dart';
 import 'paragraph_reorder_screen.dart';
 import 'version_diff_screen.dart';
@@ -1088,8 +1090,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     final ink = WoodTokens.inkFor(skin);
     final subtle = WoodTokens.subtleInkFor(skin);
     final activeStyle = _richController.activeStyle;
-    final hasSelection = _richController.selection.isValid &&
-        !_richController.selection.isCollapsed;
 
     return PopScope(
       canPop: false,
@@ -1341,6 +1341,16 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                         maxLines: null,
                         minLines: 18,
                         keyboardType: TextInputType.multiline,
+                        contextMenuBuilder: (ctx, editableTextState) {
+                          return EditorSelectionMenu(
+                            editableTextState: editableTextState,
+                            skin: skin,
+                            onStash: (cut) => _stashSelection(cutFromArticle: cut),
+                            onFindInChapter: _findSelectionInChapter,
+                            onSearchInBook: _searchSelectionInBook,
+                            onOpenClipbox: () => _openSidePanelTab(1),
+                          );
+                        },
                         style: TextStyle(
                           fontFamily: _fontFamily.flutterFamily,
                           fontSize: _fontSize,
@@ -1365,8 +1375,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                   ),
                 ),
               ),
-              // Contextual Stash Action Pill when user selects text
-              if (hasSelection) _buildSelectionStashStrip(skin),
               _buildFloatingToolbar(skin, settings.preferCornerQuotes, activeStyle),
             ],
           ),
@@ -1375,43 +1383,29 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     );
   }
 
-  Widget _buildSelectionStashStrip(PaperSkin skin) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.end,
-        children: [
-          FilledButton.tonalIcon(
-            style: FilledButton.styleFrom(
-              backgroundColor: WoodTokens.surfaceFor(skin),
-              foregroundColor: WoodTokens.inkFor(skin),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              minimumSize: const Size(0, 34),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: BorderSide(color: WoodTokens.dividerFor(skin)),
-              ),
-            ),
-            onPressed: () => _stashSelection(cutFromArticle: false),
-            icon: const Icon(Icons.bookmark_add_outlined, size: 15),
-            label: const Text('留存', style: TextStyle(fontSize: 12.5)),
-          ),
-          const SizedBox(width: 8),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: WoodTokens.accentTerracotta,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              minimumSize: const Size(0, 34),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
-            ),
-            onPressed: () => _stashSelection(cutFromArticle: true),
-            icon: const Icon(Icons.content_cut_rounded, size: 14),
-            label: const Text('剪下留存', style: TextStyle(fontSize: 12.5)),
-          ),
-        ],
+  void _findSelectionInChapter(String query) {
+    final trimmed = query.replaceAll('\n', ' ').trim();
+    if (trimmed.isEmpty) return;
+    setState(() {
+      _showFindBar = true;
+      _findCtrl.text = trimmed;
+    });
+    _runInChapterFind(trimmed, jumpToFirst: true);
+  }
+
+  Future<void> _searchSelectionInBook(String query) async {
+    final trimmed = query.replaceAll('\n', ' ').trim();
+    if (trimmed.isEmpty) return;
+    await _flushSaveNow();
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GlobalSearchScreen(
+          bookId: widget.book.id,
+          bookTitle: widget.book.title,
+          initialQuery: trimmed,
+        ),
       ),
     );
   }

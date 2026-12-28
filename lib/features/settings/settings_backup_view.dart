@@ -436,7 +436,7 @@ class _SettingsBackupViewState extends ConsumerState<SettingsBackupView> {
               Divider(height: 1, color: border),
               ListTile(
                 title: const Text('版本'),
-                trailing: Text('1.2.0', style: theme.textTheme.bodySmall),
+                trailing: Text('1.3.0', style: theme.textTheme.bodySmall),
               ),
             ],
           ),

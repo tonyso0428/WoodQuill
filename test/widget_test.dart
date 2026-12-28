@@ -18,6 +18,8 @@ import 'package:woodquill/domain/import/chapter_splitter_service.dart';
 import 'package:woodquill/domain/models/entities.dart';
 import 'package:woodquill/domain/models/paragraph_block.dart';
 import 'package:woodquill/domain/models/rich_text_models.dart';
+import 'package:woodquill/features/bookshelf/widgets/book_3d_widget.dart';
+import 'package:woodquill/services/app_preferences.dart';
 
 void main() {
   group('CjkWordCounter', () {
@@ -547,4 +549,170 @@ void main() {
       await tempDir.delete(recursive: true);
     });
   });
+
+  group('v1.3 Features (3-View Bookshelf, Chapter Merge, Character Graph, Lore Tree)', () {
+    test('BookshelfViewMode parses keys and Book3DWidget scales spine thickness by word count', () {
+      expect(BookshelfViewMode.fromKey('list'), BookshelfViewMode.list);
+      expect(BookshelfViewMode.fromKey('grid'), BookshelfViewMode.grid);
+      expect(BookshelfViewMode.fromKey('shelf3d'), BookshelfViewMode.shelf3d);
+      expect(BookshelfViewMode.fromKey('unknown'), BookshelfViewMode.list);
+
+      final thin = Book3DWidget.spineDepthForWordCount(1200);
+      final mid = Book3DWidget.spineDepthForWordCount(25000);
+      final thick = Book3DWidget.spineDepthForWordCount(150000);
+      expect(thin, lessThan(mid));
+      expect(mid, lessThan(thick));
+      expect(thick, lessThanOrEqualTo(36.0));
+    });
+
+    test('mergeChapters losslessly merges rich text, trashes sources, and updates book word count', () async {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final tempDir = await Directory.systemTemp.createTemp('woodquill_v3_merge_');
+      await AppDatabase.instance.configureForTest('${tempDir.path}/v3.db');
+      final repo = WoodQuillRepository(database: AppDatabase.instance);
+
+      final book = await repo.createBook(title: '合章测试');
+      final ch1 = (await repo.getChapters(book.id)).first;
+      final doc1 = RichDocument(const [
+        RichTextRun(text: '第一章开场，'),
+        RichTextRun(
+          text: '重点伏笔',
+          style: RichRunStyle(bold: true, colorHex: '#C96F53'),
+        ),
+        RichTextRun(text: '。'),
+      ]);
+      await repo.saveChapterContent(
+        chapterId: ch1.id,
+        bookId: book.id,
+        title: '第一章 雨夜',
+        contentDeltaJson: doc1.toDeltaJson(),
+        plainText: doc1.plainText,
+      );
+
+      final ch2 = await repo.createChapter(
+        bookId: book.id,
+        title: '第二章 黎明',
+        initialDeltaJson: RichDocument.fromPlainText('天亮了，雾气散去。').toDeltaJson(),
+        initialPlainText: '天亮了，雾气散去。',
+      );
+      final freshCh1 = (await repo.getChapterById(ch1.id))!;
+
+      final merged = await repo.mergeChapters(
+        bookId: book.id,
+        orderedChapters: [freshCh1, ch2],
+        mergedTitle: '第一章 · 雨夜至黎明',
+        includeSubHeadings: true,
+        moveOriginalsToTrash: true,
+      );
+
+      final activeChapters = await repo.getChapters(book.id);
+      final trashedChapters = await repo.getChapters(book.id, deleted: true);
+      expect(activeChapters.length, 1);
+      expect(trashedChapters.length, 2);
+      expect(merged.title, '第一章 · 雨夜至黎明');
+      expect(merged.plainText, contains('第一章 雨夜'));
+      expect(merged.plainText, contains('重点伏笔'));
+      expect(merged.plainText, contains('天亮了，雾气散去。'));
+
+      // Rich style preserved losslessly
+      final parsedMerged = RichDocument.fromDeltaJson(merged.contentDeltaJson);
+      final styledRun = parsedMerged.runs.firstWhere((r) => r.text == '重点伏笔');
+      expect(styledRun.style.bold, isTrue);
+      expect(styledRun.style.colorHex, '#C96F53');
+
+      final refreshedBook = await repo.getBookById(book.id);
+      expect(refreshedBook!.totalWordCount, merged.wordCount);
+
+      await AppDatabase.instance.close();
+      await tempDir.delete(recursive: true);
+    });
+
+    test('CharacterRelation CRUD, graph coordinates, and Lore Tree parent hierarchy + cycle guard', () async {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final tempDir = await Directory.systemTemp.createTemp('woodquill_v3_graph_');
+      await AppDatabase.instance.configureForTest('${tempDir.path}/v3g.db');
+      final repo = WoodQuillRepository(database: AppDatabase.instance);
+
+      final book = await repo.createBook(title: '人物与设定树测试');
+      final charA = await repo.createCodexEntry(
+        bookId: book.id,
+        category: CodexCategory.character,
+        title: '林夏',
+      );
+      final charB = await repo.createCodexEntry(
+        bookId: book.id,
+        category: CodexCategory.character,
+        title: '陆沉',
+      );
+
+      // Character Relations CRUD & graph coords
+      final rel = await repo.createCharacterRelation(
+        bookId: book.id,
+        sourceEntryId: charA.id,
+        targetEntryId: charB.id,
+        label: '旧友',
+        colorHex: '#C96F53',
+        isBidirectional: true,
+      );
+      expect((await repo.getCharacterRelations(book.id)).length, 1);
+      expect((await repo.getRelationsForEntry(charB.id)).first.label, '旧友');
+
+      await repo.updateCharacterRelation(rel.copyWith(label: '搭档'));
+      expect((await repo.getCharacterRelations(book.id)).first.label, '搭档');
+
+      await repo.updateCodexGraphPosition(charA.id, 420.5, 510.0);
+      final freshA = await repo.getCodexEntryById(charA.id);
+      expect(freshA!.graphX, 420.5);
+      expect(freshA.graphY, 510.0);
+
+      await repo.deleteCharacterRelation(rel.id);
+      expect((await repo.getCharacterRelations(book.id)), isEmpty);
+
+      // Lore Tree hierarchy (Company -> Dept -> Team) & cycle guard
+      final ceo = await repo.createCodexEntry(
+        bookId: book.id,
+        category: CodexCategory.world,
+        title: '总公司',
+      );
+      final dept = await repo.createCodexEntry(
+        bookId: book.id,
+        category: CodexCategory.world,
+        title: '研发部',
+        parentId: ceo.id,
+      );
+      final team = await repo.createCodexEntry(
+        bookId: book.id,
+        category: CodexCategory.world,
+        title: '核心组',
+        parentId: dept.id,
+      );
+
+      final all = await repo.getCodexEntries(book.id);
+      // Setting ceo's parent to team would form a cycle -> must be rejected!
+      expect(repo.wouldCreateCodexCycle(all, ceo.id, team.id), isTrue);
+      expect(repo.wouldCreateCodexCycle(all, ceo.id, ceo.id), isTrue);
+      expect(repo.wouldCreateCodexCycle(all, team.id, ceo.id), isFalse);
+
+      final cyclicUpdate = await repo.updateCodexParent(
+        bookId: book.id,
+        entryId: ceo.id,
+        newParentId: team.id,
+      );
+      expect(cyclicUpdate, isFalse);
+
+      final validReparent = await repo.updateCodexParent(
+        bookId: book.id,
+        entryId: team.id,
+        newParentId: ceo.id,
+      );
+      expect(validReparent, isTrue);
+      expect((await repo.getCodexEntryById(team.id))!.parentId, ceo.id);
+
+      await AppDatabase.instance.close();
+      await tempDir.delete(recursive: true);
+    });
+  });
 }
+

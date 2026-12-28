@@ -5,20 +5,24 @@ import '../../core/theme/wood_tokens.dart';
 import '../../domain/models/entities.dart';
 import '../../domain/models/rich_text_models.dart';
 import '../../providers/app_providers.dart';
+import 'character_graph_screen.dart';
 
 /// Editor for a Story Bible / Codex entry (Character, World, Location, Item, Outline, Note).
-/// Combines modern lightweight editable pill attributes with a full rich-text editor.
+/// Combines modern lightweight editable pill attributes, hierarchical parent selection
+/// (Lore Tree), character relation links, and a rich-text editor.
 class CodexEditorScreen extends ConsumerStatefulWidget {
   const CodexEditorScreen({
     super.key,
     required this.bookId,
     this.existingEntry,
     this.initialCategory = CodexCategory.character,
+    this.initialParentId,
   });
 
   final String bookId;
   final CodexEntry? existingEntry;
   final CodexCategory initialCategory;
+  final String? initialParentId;
 
   @override
   ConsumerState<CodexEditorScreen> createState() => _CodexEditorScreenState();
@@ -31,6 +35,8 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
   late WoodQuillRichController _richCtrl;
   late List<CodexAttribute> _attributes;
   late bool _isPinned;
+  String? _parentId;
+  CodexEntry? _workingEntry;
   bool _saving = false;
 
   @override
@@ -38,6 +44,7 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
     super.initState();
     final e = widget.existingEntry;
     final skin = ref.read(appSettingsProvider).paperSkin;
+    _workingEntry = e;
     _category = e?.category ?? widget.initialCategory;
     _titleCtrl = TextEditingController(text: e?.title ?? '');
     _subtitleCtrl = TextEditingController(text: e?.subtitle ?? '');
@@ -47,6 +54,7 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
     );
     _attributes = List<CodexAttribute>.from(e?.attributes ?? const []);
     _isPinned = e?.isPinned ?? false;
+    _parentId = e?.parentId ?? widget.initialParentId;
   }
 
   @override
@@ -124,23 +132,21 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
     });
   }
 
-  Future<void> _save() async {
-    if (_saving) return;
+  Future<CodexEntry?> _persistCurrentEntry() async {
     final title = _titleCtrl.text.trim();
     if (title.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请填写设定名称（如角色名、地点名）')),
+        const SnackBar(content: Text('请填写设定名称')),
       );
-      return;
+      return null;
     }
 
-    setState(() => _saving = true);
     final repo = ref.read(repositoryProvider);
     final deltaJson = _richCtrl.toDeltaJson();
     final plain = _richCtrl.text;
 
-    if (widget.existingEntry == null) {
-      await repo.createCodexEntry(
+    if (_workingEntry == null) {
+      final created = await repo.createCodexEntry(
         bookId: widget.bookId,
         category: _category,
         title: title,
@@ -149,30 +155,220 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
         contentDeltaJson: deltaJson,
         plainText: plain,
         isPinned: _isPinned,
+        parentId: _parentId,
       );
+      _workingEntry = created;
     } else {
-      await repo.updateCodexEntry(
-        widget.existingEntry!.copyWith(
-          category: _category,
-          title: title,
-          subtitle: _subtitleCtrl.text.trim(),
-          attributes: _attributes,
-          contentDeltaJson: deltaJson,
-          plainText: plain,
-          isPinned: _isPinned,
-        ),
+      final updated = _workingEntry!.copyWith(
+        category: _category,
+        title: title,
+        subtitle: _subtitleCtrl.text.trim(),
+        attributes: _attributes,
+        contentDeltaJson: deltaJson,
+        plainText: plain,
+        isPinned: _isPinned,
+        parentId: _parentId,
+        clearParentId: _parentId == null,
       );
+      await repo.updateCodexEntry(updated);
+      _workingEntry = updated;
     }
 
     triggerDataRefresh(ref);
+    return _workingEntry;
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    final saved = await _persistCurrentEntry();
     if (mounted) {
       setState(() => _saving = false);
-      Navigator.pop(context, true);
+      if (saved != null) Navigator.pop(context, true);
+    }
+  }
+
+  Future<void> _addOrEditCharacterRelation(
+    List<CodexEntry> allCharacters, {
+    CharacterRelation? existing,
+  }) async {
+    var current = _workingEntry;
+    if (current == null) {
+      current = await _persistCurrentEntry();
+      if (current == null || !mounted) return;
+      setState(() {});
+    }
+
+    final others = allCharacters.where((c) => c.id != current!.id).toList();
+    if (others.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先创建其他人物卡片')),
+      );
+      return;
+    }
+
+    final isExistingSource = existing == null || existing.sourceEntryId == current.id;
+    String otherId = existing != null
+        ? (isExistingSource ? existing.targetEntryId : existing.sourceEntryId)
+        : others.first.id;
+    if (!others.any((o) => o.id == otherId)) {
+      otherId = others.first.id;
+    }
+
+    final labelCtrl = TextEditingController(text: existing?.label ?? '');
+    String colorHex = existing?.colorHex ?? kRelationColorPalette.first;
+    bool isBidirectional = existing?.isBidirectional ?? false;
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(existing == null ? '添加人物关系' : '编辑人物关系'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: otherId,
+                  decoration: const InputDecoration(labelText: '关联人物'),
+                  items: others
+                      .map(
+                        (c) => DropdownMenuItem(
+                          value: c.id,
+                          child: Text(c.title, overflow: TextOverflow.ellipsis),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) setDialogState(() => otherId = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: labelCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '关系',
+                    hintText: '如：好友 / 恋人 / 师徒 / 对手',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: kRelationPresetLabels.map((preset) {
+                    return ActionChip(
+                      label: Text(preset, style: const TextStyle(fontSize: 12)),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => labelCtrl.text = preset,
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeTrackColor: WoodTokens.accentTerracotta,
+                  title: const Text('双向关系'),
+                  value: isBidirectional,
+                  onChanged: (v) => setDialogState(() => isBidirectional = v),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: kRelationColorPalette.map((hex) {
+                    final selected = colorHex == hex;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: GestureDetector(
+                        onTap: () => setDialogState(() => colorHex = hex),
+                        child: Container(
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            color: WoodTokens.fromHex(hex),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: selected
+                                  ? WoodTokens.inkEspresso
+                                  : Colors.transparent,
+                              width: 2.2,
+                            ),
+                          ),
+                          child: selected
+                              ? const Icon(Icons.check, size: 13, color: Colors.white)
+                              : null,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            if (existing != null)
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFB84A39),
+                ),
+                onPressed: () => Navigator.pop(ctx, 'delete'),
+                child: const Text('删除'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: WoodTokens.accentTerracotta,
+              ),
+              onPressed: () => Navigator.pop(ctx, 'save'),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final label = labelCtrl.text.trim();
+    labelCtrl.dispose();
+
+    if (action == null) return;
+    final repo = ref.read(repositoryProvider);
+
+    if (action == 'delete' && existing != null) {
+      await repo.deleteCharacterRelation(existing.id);
+      triggerDataRefresh(ref);
+      return;
+    }
+
+    if (action == 'save') {
+      if (existing == null) {
+        await repo.createCharacterRelation(
+          bookId: widget.bookId,
+          sourceEntryId: current.id,
+          targetEntryId: otherId,
+          label: label.isEmpty ? '相关' : label,
+          colorHex: colorHex,
+          isBidirectional: isBidirectional,
+        );
+      } else {
+        await repo.updateCharacterRelation(
+          existing.copyWith(
+            sourceEntryId: isExistingSource ? current.id : otherId,
+            targetEntryId: isExistingSource ? otherId : current.id,
+            label: label.isEmpty ? '相关' : label,
+            colorHex: colorHex,
+            isBidirectional: isBidirectional,
+          ),
+        );
+      }
+      triggerDataRefresh(ref);
     }
   }
 
   Future<void> _deleteEntry() async {
-    final existing = widget.existingEntry;
+    final existing = _workingEntry;
     if (existing == null) return;
     final ok = await showDialog<bool>(
       context: context,
@@ -204,25 +400,47 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
     _richCtrl.isDarkMode = skin == PaperSkin.night;
     final theme = Theme.of(context);
     final activeStyle = _richCtrl.activeStyle;
+    final repo = ref.read(repositoryProvider);
+
+    final allEntries =
+        ref.watch(codexEntriesProvider(widget.bookId)).valueOrNull ??
+            const <CodexEntry>[];
+    final currentId = _workingEntry?.id;
+    final validParents = allEntries.where((e) {
+      if (currentId == null) return true;
+      return !repo.wouldCreateCodexCycle(allEntries, currentId, e.id);
+    }).toList();
+    final safeParentValue = validParents.any((e) => e.id == _parentId)
+        ? _parentId
+        : null;
+
+    final allCharacters = allEntries
+        .where((e) => e.category == CodexCategory.character)
+        .toList();
+    final charMap = {for (final c in allCharacters) c.id: c};
+    final entryRelations = currentId != null
+        ? (ref.watch(entryRelationsProvider(currentId)).valueOrNull ??
+            const <CharacterRelation>[])
+        : const <CharacterRelation>[];
 
     return PaperBackground(
       skin: skin,
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
-          title: Text(widget.existingEntry == null ? '新建设定卡片' : '编辑设定卡片'),
+          title: Text(_workingEntry == null ? '新建设定' : '编辑设定'),
           actions: [
             IconButton(
-              tooltip: _isPinned ? '已置顶至速查小抄' : '置顶至速查小抄',
+              tooltip: _isPinned ? '已置顶' : '置顶',
               icon: Icon(
                 _isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
                 color: _isPinned ? WoodTokens.accentTerracotta : null,
               ),
               onPressed: () => setState(() => _isPinned = !_isPinned),
             ),
-            if (widget.existingEntry != null)
+            if (_workingEntry != null)
               IconButton(
-                tooltip: '删除设定',
+                tooltip: '删除',
                 icon: const Icon(Icons.delete_outline_rounded),
                 onPressed: _deleteEntry,
               ),
@@ -282,6 +500,101 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
                         labelText: '简述',
                       ),
                     ),
+                    if (validParents.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String?>(
+                        initialValue: safeParentValue,
+                        decoration: const InputDecoration(
+                          labelText: '上级设定（设定树层级）',
+                        ),
+                        items: [
+                          const DropdownMenuItem<String?>(
+                            value: null,
+                            child: Text('无（顶层）'),
+                          ),
+                          ...validParents.map(
+                            (e) => DropdownMenuItem<String?>(
+                              value: e.id,
+                              child: Text(
+                                '[${e.category.label}] ${e.title}',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ),
+                        ],
+                        onChanged: (v) => setState(() => _parentId = v),
+                      ),
+                    ],
+                    if (_category == CodexCategory.character) ...[
+                      const SizedBox(height: 18),
+                      Row(
+                        children: [
+                          Text('人物关系', style: theme.textTheme.titleMedium),
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => CharacterGraphScreen(
+                                    bookId: widget.bookId,
+                                    bookTitle: '',
+                                  ),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.hub_outlined, size: 17),
+                            label: const Text('关系图'),
+                          ),
+                          TextButton.icon(
+                            onPressed: () =>
+                                _addOrEditCharacterRelation(allCharacters),
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: const Text('添加'),
+                          ),
+                        ],
+                      ),
+                      if (entryRelations.isEmpty)
+                        Text(
+                          allCharacters.length < 2
+                              ? '创建更多人物后可在此关联关系并生成关系图'
+                              : '暂未关联其他人物',
+                          style: theme.textTheme.bodySmall,
+                        )
+                      else
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: entryRelations.map((rel) {
+                            final isSource = rel.sourceEntryId == currentId;
+                            final otherId = isSource
+                                ? rel.targetEntryId
+                                : rel.sourceEntryId;
+                            final otherTitle =
+                                charMap[otherId]?.title ?? '未知人物';
+                            final arrow = rel.isBidirectional
+                                ? '↔'
+                                : (isSource ? '→' : '←');
+                            return InputChip(
+                              avatar: CircleAvatar(
+                                backgroundColor:
+                                    WoodTokens.fromHex(rel.colorHex),
+                                radius: 5,
+                              ),
+                              label: Text('${rel.label} $arrow $otherTitle'),
+                              backgroundColor: WoodTokens.surfaceFor(skin),
+                              onPressed: () => _addOrEditCharacterRelation(
+                                allCharacters,
+                                existing: rel,
+                              ),
+                              onDeleted: () async {
+                                await repo.deleteCharacterRelation(rel.id);
+                                triggerDataRefresh(ref);
+                              },
+                            );
+                          }).toList(),
+                        ),
+                    ],
                     const SizedBox(height: 18),
                     Row(
                       children: [

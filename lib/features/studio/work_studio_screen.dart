@@ -8,7 +8,9 @@ import '../../domain/models/entities.dart';
 import '../../providers/app_providers.dart';
 import '../../services/export_orchestrator.dart';
 import '../bookshelf/create_book_sheet.dart';
+import '../codex/character_graph_screen.dart';
 import '../codex/codex_editor_screen.dart';
+import '../codex/lore_tree_view.dart';
 import '../cover/book_cover_view.dart';
 import '../cover/cover_canvas_screen.dart';
 import '../editor/paper_editor_screen.dart';
@@ -33,6 +35,11 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
   CodexCategory? _selectedCodexFilter;
+  bool _isCodexTreeMode = false;
+
+  // Multi-chapter merge state (preserves click order)
+  bool _isMergeMode = false;
+  final List<String> _mergeChapterIds = [];
 
   ExportFormat _exportFormat = ExportFormat.docx;
   bool _includeCover = true;
@@ -634,6 +641,107 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     );
   }
 
+  Future<void> _confirmMergeChapters(Book book, List<Chapter> allChapters) async {
+    final chapterMap = {for (final c in allChapters) c.id: c};
+    final ordered = _mergeChapterIds
+        .map((id) => chapterMap[id])
+        .whereType<Chapter>()
+        .toList();
+    if (ordered.length < 2) return;
+
+    final titleCtrl = TextEditingController(text: ordered.first.title);
+    bool includeSubHeadings = true;
+    bool moveOriginalsToTrash = true;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('合并 ${ordered.length} 个章节'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: titleCtrl,
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: '合并后章节名'),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '合并顺序：${ordered.map((c) => c.title).join(' → ')}',
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeTrackColor: WoodTokens.accentTerracotta,
+                  title: const Text('保留原章节标题作分隔'),
+                  value: includeSubHeadings,
+                  onChanged: (v) =>
+                      setDialogState(() => includeSubHeadings = v),
+                ),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeTrackColor: WoodTokens.accentTerracotta,
+                  title: const Text('原章节移入回收站'),
+                  value: moveOriginalsToTrash,
+                  onChanged: (v) =>
+                      setDialogState(() => moveOriginalsToTrash = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: WoodTokens.accentTerracotta,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('合并'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final mergedTitle = titleCtrl.text.trim();
+    titleCtrl.dispose();
+    if (ok != true) return;
+
+    await ref.read(repositoryProvider).mergeChapters(
+          bookId: book.id,
+          orderedChapters: ordered,
+          mergedTitle: mergedTitle.isEmpty ? ordered.first.title : mergedTitle,
+          includeSubHeadings: includeSubHeadings,
+          moveOriginalsToTrash: moveOriginalsToTrash,
+        );
+    triggerDataRefresh(ref);
+
+    if (mounted) {
+      setState(() {
+        _isMergeMode = false;
+        _mergeChapterIds.clear();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            moveOriginalsToTrash
+                ? '已合并 ${ordered.length} 章，原章节已移入回收站'
+                : '已合并生成新章节',
+          ),
+        ),
+      );
+    }
+  }
+
   Widget _buildChaptersTab(
     Book book,
     List<Volume> volumes,
@@ -642,6 +750,8 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     ThemeData theme,
   ) {
     final volumeMap = {for (final v in volumes) v.id: v};
+    final validChapterIds = chapters.map((c) => c.id).toSet();
+    _mergeChapterIds.removeWhere((id) => !validChapterIds.contains(id));
 
     return Column(
       children: [
@@ -649,50 +759,101 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
           child: Row(
             children: [
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: WoodTokens.accentTerracotta,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: WoodTokens.accentTerracotta,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 13,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        onPressed: () =>
+                            _createChapterDialog(book, volumes, chapters.length),
+                        icon: const Icon(Icons.add_rounded, size: 17),
+                        label: const Text('新章节'),
+                      ),
+                      const SizedBox(width: 6),
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) =>
+                                  ImportSplitScreen(targetBook: book),
+                            ),
+                          );
+                        },
+                        child: const Text('导入分章'),
+                      ),
+                      const SizedBox(width: 6),
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        onPressed: () =>
+                            _createVolumeDialog(book, volumes.length),
+                        child: const Text('分卷'),
+                      ),
+                      if (chapters.length >= 2) ...[
+                        const SizedBox(width: 6),
+                        OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            backgroundColor: _isMergeMode
+                                ? WoodTokens.accentTerracottaSoft
+                                : null,
+                            foregroundColor: _isMergeMode
+                                ? WoodTokens.accentTerracotta
+                                : null,
+                            side: _isMergeMode
+                                ? const BorderSide(
+                                    color: WoodTokens.accentTerracotta,
+                                  )
+                                : null,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 8,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              _isMergeMode = !_isMergeMode;
+                              _mergeChapterIds.clear();
+                            });
+                          },
+                          child: Text(_isMergeMode ? '取消合并' : '合并'),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-                onPressed: () =>
-                    _createChapterDialog(book, volumes, chapters.length),
-                icon: const Icon(Icons.add_rounded, size: 17),
-                label: const Text('新章节'),
               ),
-              const SizedBox(width: 8),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => ImportSplitScreen(targetBook: book),
-                    ),
-                  );
-                },
-                child: const Text('导入分章'),
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-                onPressed: () => _createVolumeDialog(book, volumes.length),
-                child: const Text('分卷'),
-              ),
-              const Spacer(),
               IconButton(
                 tooltip: '回收站',
                 icon: const Icon(Icons.delete_sweep_outlined, size: 20),
@@ -707,111 +868,248 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
               ? Center(
                   child: Text('暂无章节', style: theme.textTheme.bodySmall),
                 )
-              : ReorderableListView.builder(
-                  padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
-                  itemCount: chapters.length,
-                  onReorder: (oldIndex, newIndex) async {
-                    if (newIndex > oldIndex) newIndex--;
-                    final reordered = List<Chapter>.from(chapters);
-                    final item = reordered.removeAt(oldIndex);
-                    reordered.insert(newIndex, item);
-                    await ref
-                        .read(repositoryProvider)
-                        .reorderChapters(book.id, reordered);
-                    triggerDataRefresh(ref);
-                  },
-                  itemBuilder: (_, i) {
-                    final ch = chapters[i];
-                    final vol = ch.volumeId != null ? volumeMap[ch.volumeId] : null;
-                    return Container(
-                      key: ValueKey(ch.id),
-                      margin: const EdgeInsets.only(bottom: 10),
-                      decoration: BoxDecoration(
-                        color: WoodTokens.cardFor(skin),
-                        borderRadius: BorderRadius.circular(15),
-                        border: Border.all(color: WoodTokens.dividerFor(skin)),
-                      ),
-                      child: ListTile(
-                        contentPadding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
-                        onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) =>
-                                  PaperEditorScreen(book: book, chapter: ch),
+              : _isMergeMode
+                  ? ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 20),
+                      itemCount: chapters.length,
+                      itemBuilder: (_, i) {
+                        final ch = chapters[i];
+                        final vol =
+                            ch.volumeId != null ? volumeMap[ch.volumeId] : null;
+                        final orderIndex = _mergeChapterIds.indexOf(ch.id);
+                        final selected = orderIndex >= 0;
+
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? WoodTokens.accentTerracottaSoft
+                                    .withValues(alpha: 0.45)
+                                : WoodTokens.cardFor(skin),
+                            borderRadius: BorderRadius.circular(15),
+                            border: Border.all(
+                              color: selected
+                                  ? WoodTokens.accentTerracotta
+                                  : WoodTokens.dividerFor(skin),
+                              width: selected ? 1.5 : 1,
                             ),
-                          );
-                        },
-                        title: Row(
-                          children: [
-                            Container(
-                              width: 7,
-                              height: 7,
-                              margin: const EdgeInsets.only(right: 8),
+                          ),
+                          child: ListTile(
+                            contentPadding:
+                                const EdgeInsets.fromLTRB(14, 4, 14, 4),
+                            onTap: () {
+                              setState(() {
+                                if (selected) {
+                                  _mergeChapterIds.remove(ch.id);
+                                } else {
+                                  _mergeChapterIds.add(ch.id);
+                                }
+                              });
+                            },
+                            leading: Container(
+                              width: 26,
+                              height: 26,
+                              alignment: Alignment.center,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                color: ch.isCompleted
-                                    ? WoodTokens.statusMatcha
-                                    : WoodTokens.woodBirchLight,
+                                color: selected
+                                    ? WoodTokens.accentTerracotta
+                                    : Colors.transparent,
+                                border: Border.all(
+                                  color: selected
+                                      ? WoodTokens.accentTerracotta
+                                      : WoodTokens.woodBirch,
+                                  width: 1.6,
+                                ),
                               ),
+                              child: selected
+                                  ? Text(
+                                      '${orderIndex + 1}',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    )
+                                  : null,
                             ),
-                            Expanded(
-                              child: Text(
-                                ch.title,
-                                style: theme.textTheme.titleMedium,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
+                            title: Text(
+                              ch.title,
+                              style: theme.textTheme.titleMedium,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                          ],
-                        ),
-                        subtitle: Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            [
-                              if (vol != null) vol.title,
-                              '${ch.wordCount} 字',
-                              CjkWordCounter.formatRelativeTime(ch.updatedAt),
-                            ].join(' · '),
-                            style: theme.textTheme.bodySmall,
+                            subtitle: Text(
+                              [
+                                if (vol != null) vol.title,
+                                '${ch.wordCount} 字',
+                              ].join(' · '),
+                              style: theme.textTheme.bodySmall,
+                            ),
                           ),
-                        ),
-                        trailing: PopupMenuButton<String>(
-                          icon: const Icon(Icons.more_vert_rounded, size: 19),
-                          onSelected: (act) async {
-                            if (act == 'trash') {
-                              await ref
-                                  .read(repositoryProvider)
-                                  .softDeleteChapter(ch.id, book.id);
-                              triggerDataRefresh(ref);
-                              if (mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('已移入回收站')),
-                                );
-                              }
-                            } else if (act == 'toggle_done') {
-                              await ref.read(repositoryProvider).updateChapterMeta(
-                                    ch.copyWith(isCompleted: !ch.isCompleted),
-                                  );
-                              triggerDataRefresh(ref);
-                            }
-                          },
-                          itemBuilder: (_) => [
-                            PopupMenuItem(
-                              value: 'toggle_done',
-                              child: Text(ch.isCompleted ? '改回草稿' : '标记完稿'),
+                        );
+                      },
+                    )
+                  : ReorderableListView.builder(
+                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
+                      itemCount: chapters.length,
+                      onReorder: (oldIndex, newIndex) async {
+                        if (newIndex > oldIndex) newIndex--;
+                        final reordered = List<Chapter>.from(chapters);
+                        final item = reordered.removeAt(oldIndex);
+                        reordered.insert(newIndex, item);
+                        await ref
+                            .read(repositoryProvider)
+                            .reorderChapters(book.id, reordered);
+                        triggerDataRefresh(ref);
+                      },
+                      itemBuilder: (_, i) {
+                        final ch = chapters[i];
+                        final vol =
+                            ch.volumeId != null ? volumeMap[ch.volumeId] : null;
+                        return Container(
+                          key: ValueKey(ch.id),
+                          margin: const EdgeInsets.only(bottom: 10),
+                          decoration: BoxDecoration(
+                            color: WoodTokens.cardFor(skin),
+                            borderRadius: BorderRadius.circular(15),
+                            border: Border.all(color: WoodTokens.dividerFor(skin)),
+                          ),
+                          child: ListTile(
+                            contentPadding:
+                                const EdgeInsets.fromLTRB(16, 4, 8, 4),
+                            onTap: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => PaperEditorScreen(
+                                    book: book,
+                                    chapter: ch,
+                                  ),
+                                ),
+                              );
+                            },
+                            title: Row(
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  margin: const EdgeInsets.only(right: 8),
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: ch.isCompleted
+                                        ? WoodTokens.statusMatcha
+                                        : WoodTokens.woodBirchLight,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    ch.title,
+                                    style: theme.textTheme.titleMedium,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
                             ),
-                            const PopupMenuItem(
-                              value: 'trash',
-                              child: Text('删除'),
+                            subtitle: Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                [
+                                  if (vol != null) vol.title,
+                                  '${ch.wordCount} 字',
+                                  CjkWordCounter.formatRelativeTime(ch.updatedAt),
+                                ].join(' · '),
+                                style: theme.textTheme.bodySmall,
+                              ),
                             ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                            trailing: PopupMenuButton<String>(
+                              icon:
+                                  const Icon(Icons.more_vert_rounded, size: 19),
+                              onSelected: (act) async {
+                                if (act == 'trash') {
+                                  await ref
+                                      .read(repositoryProvider)
+                                      .softDeleteChapter(ch.id, book.id);
+                                  triggerDataRefresh(ref);
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(content: Text('已移入回收站')),
+                                    );
+                                  }
+                                } else if (act == 'toggle_done') {
+                                  await ref
+                                      .read(repositoryProvider)
+                                      .updateChapterMeta(
+                                        ch.copyWith(
+                                          isCompleted: !ch.isCompleted,
+                                        ),
+                                      );
+                                  triggerDataRefresh(ref);
+                                }
+                              },
+                              itemBuilder: (_) => [
+                                PopupMenuItem(
+                                  value: 'toggle_done',
+                                  child:
+                                      Text(ch.isCompleted ? '改回草稿' : '标记完稿'),
+                                ),
+                                const PopupMenuItem(
+                                  value: 'trash',
+                                  child: Text('删除'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
         ),
+        if (_isMergeMode)
+          SafeArea(
+            top: false,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 12),
+              decoration: BoxDecoration(
+                color: WoodTokens.surfaceFor(skin),
+                border: Border(
+                  top: BorderSide(color: WoodTokens.dividerFor(skin)),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _mergeChapterIds.length < 2
+                          ? '请按顺序选择至少 2 个章节'
+                          : '已选 ${_mergeChapterIds.length} 章',
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      setState(() {
+                        _isMergeMode = false;
+                        _mergeChapterIds.clear();
+                      });
+                    },
+                    child: const Text('取消'),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: WoodTokens.accentTerracotta,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _mergeChapterIds.length >= 2
+                        ? () => _confirmMergeChapters(book, chapters)
+                        : null,
+                    child: const Text('合并章节'),
+                  ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -825,53 +1123,74 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     final filtered = _selectedCodexFilter == null
         ? entries
         : entries.where((e) => e.category == _selectedCodexFilter).toList();
+    final entryMap = {for (final e in entries) e.id: e};
 
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(18, 2, 18, 8),
+          padding: const EdgeInsets.fromLTRB(18, 2, 18, 6),
           child: Row(
             children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: ChoiceChip(
-                          label: const Text('全部'),
-                          selected: _selectedCodexFilter == null,
-                          selectedColor: WoodTokens.accentTerracottaSoft,
-                          onSelected: (_) =>
-                              setState(() => _selectedCodexFilter = null),
-                        ),
-                      ),
-                      ...CodexCategory.values.map((cat) {
-                        final selected = _selectedCodexFilter == cat;
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            label: Text(cat.label),
-                            selected: selected,
-                            selectedColor: WoodTokens.accentTerracottaSoft,
-                            onSelected: (_) =>
-                                setState(() => _selectedCodexFilter = cat),
-                          ),
-                        );
-                      }),
-                    ],
-                  ),
+              // Card / Tree view switcher
+              Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: WoodTokens.surfaceFor(skin),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: WoodTokens.dividerFor(skin)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _CodexModeButton(
+                      label: '卡片',
+                      icon: Icons.view_agenda_outlined,
+                      selected: !_isCodexTreeMode,
+                      skin: skin,
+                      onTap: () => setState(() => _isCodexTreeMode = false),
+                    ),
+                    _CodexModeButton(
+                      label: '设定树',
+                      icon: Icons.account_tree_outlined,
+                      selected: _isCodexTreeMode,
+                      skin: skin,
+                      onTap: () => setState(() => _isCodexTreeMode = true),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => CharacterGraphScreen(
+                        bookId: book.id,
+                        bookTitle: book.title,
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.hub_outlined, size: 16),
+                label: const Text('关系图', style: TextStyle(fontSize: 12.5)),
+              ),
+              const Spacer(),
               FilledButton.icon(
                 style: FilledButton.styleFrom(
                   backgroundColor: WoodTokens.accentTerracotta,
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(12),
                   ),
                 ),
                 onPressed: () {
@@ -892,20 +1211,49 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
             ],
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: const Text('全部'),
+                    selected: _selectedCodexFilter == null,
+                    selectedColor: WoodTokens.accentTerracottaSoft,
+                    onSelected: (_) =>
+                        setState(() => _selectedCodexFilter = null),
+                  ),
+                ),
+                ...CodexCategory.values.map((cat) {
+                  final selected = _selectedCodexFilter == cat;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(cat.label),
+                      selected: selected,
+                      selectedColor: WoodTokens.accentTerracottaSoft,
+                      onSelected: (_) =>
+                          setState(() => _selectedCodexFilter = cat),
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+        ),
         Expanded(
           child: filtered.isEmpty
               ? Center(
                   child: Text('暂无设定', style: theme.textTheme.bodySmall),
                 )
-              : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
-                  itemCount: filtered.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                  itemBuilder: (_, i) {
-                    final entry = filtered[i];
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(16),
-                      onTap: () {
+              : _isCodexTreeMode
+                  ? LoreTreeView(
+                      entries: filtered,
+                      skin: skin,
+                      onTapEntry: (entry) {
                         Navigator.push(
                           context,
                           MaterialPageRoute(
@@ -916,99 +1264,155 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                           ),
                         );
                       },
-                      child: Container(
-                        padding: const EdgeInsets.all(15),
-                        decoration: BoxDecoration(
-                          color: WoodTokens.cardFor(skin),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: WoodTokens.dividerFor(skin)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: WoodTokens.accentTerracottaSoft,
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Text(
-                                    entry.category.label,
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      color: WoodTokens.accentTerracotta,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    entry.title,
-                                    style: theme.textTheme.titleMedium,
-                                  ),
-                                ),
-                                if (entry.isPinned)
-                                  const Icon(
-                                    Icons.push_pin_rounded,
-                                    size: 16,
-                                    color: WoodTokens.woodOakWarm,
-                                  ),
-                              ],
+                      onAddChildEntry: (parent) {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => CodexEditorScreen(
+                              bookId: book.id,
+                              initialCategory: parent.category,
+                              initialParentId: parent.id,
                             ),
-                            if (entry.subtitle.trim().isNotEmpty) ...[
-                              const SizedBox(height: 5),
-                              Text(entry.subtitle, style: theme.textTheme.bodySmall),
-                            ],
-                            if (entry.attributes.isNotEmpty) ...[
-                              const SizedBox(height: 8),
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 6,
-                                children: entry.attributes.take(5).map((a) {
-                                  return Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 3,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: WoodTokens.surfaceFor(skin),
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    child: Text(
-                                      a.key.isEmpty
-                                          ? a.value
-                                          : '${a.key}：${a.value}',
-                                      style: theme.textTheme.bodySmall?.copyWith(
-                                        fontSize: 11.5,
+                          ),
+                        );
+                      },
+                    )
+                  : ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 10),
+                      itemBuilder: (_, i) {
+                        final entry = filtered[i];
+                        final parent = entry.parentId != null
+                            ? entryMap[entry.parentId]
+                            : null;
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => CodexEditorScreen(
+                                  bookId: book.id,
+                                  existingEntry: entry,
+                                ),
+                              ),
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.all(15),
+                            decoration: BoxDecoration(
+                              color: WoodTokens.cardFor(skin),
+                              borderRadius: BorderRadius.circular(16),
+                              border:
+                                  Border.all(color: WoodTokens.dividerFor(skin)),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: WoodTokens.accentTerracottaSoft,
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Text(
+                                        entry.category.label,
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          color: WoodTokens.accentTerracotta,
+                                          fontWeight: FontWeight.w600,
+                                        ),
                                       ),
                                     ),
-                                  );
-                                }).toList(),
-                              ),
-                            ],
-                            if (entry.plainText.trim().isNotEmpty) ...[
-                              const SizedBox(height: 8),
-                              Text(
-                                entry.plainText.trim(),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  height: 1.5,
+                                    if (parent != null) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: WoodTokens.surfaceFor(skin),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          '↳ ${parent.title}',
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(fontSize: 11),
+                                        ),
+                                      ),
+                                    ],
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        entry.title,
+                                        style: theme.textTheme.titleMedium,
+                                      ),
+                                    ),
+                                    if (entry.isPinned)
+                                      const Icon(
+                                        Icons.push_pin_rounded,
+                                        size: 16,
+                                        color: WoodTokens.woodOakWarm,
+                                      ),
+                                  ],
                                 ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                                if (entry.subtitle.trim().isNotEmpty) ...[
+                                  const SizedBox(height: 5),
+                                  Text(entry.subtitle,
+                                      style: theme.textTheme.bodySmall),
+                                ],
+                                if (entry.attributes.isNotEmpty) ...[
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: entry.attributes.take(5).map((a) {
+                                      return Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 3,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: WoodTokens.surfaceFor(skin),
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                        ),
+                                        child: Text(
+                                          a.key.isEmpty
+                                              ? a.value
+                                              : '${a.key}：${a.value}',
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(fontSize: 11.5),
+                                        ),
+                                      );
+                                    }).toList(),
+                                  ),
+                                ],
+                                if (entry.plainText.trim().isNotEmpty) ...[
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    entry.plainText.trim(),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      height: 1.5,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
         ),
       ],
     );
@@ -1267,3 +1671,53 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     );
   }
 }
+
+class _CodexModeButton extends StatelessWidget {
+  const _CodexModeButton({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.skin,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final PaperSkin skin;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = selected
+        ? WoodTokens.accentTerracotta
+        : WoodTokens.subtleInkFor(skin);
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: selected ? WoodTokens.cardFor(skin) : Colors.transparent,
+          borderRadius: BorderRadius.circular(9),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: fg),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: fg,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+

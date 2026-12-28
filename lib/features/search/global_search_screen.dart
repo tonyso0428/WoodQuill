@@ -12,10 +12,12 @@ class GlobalSearchScreen extends ConsumerStatefulWidget {
     super.key,
     this.bookId,
     this.bookTitle,
+    this.initialQuery,
   });
 
   final String? bookId;
   final String? bookTitle;
+  final String? initialQuery;
 
   @override
   ConsumerState<GlobalSearchScreen> createState() => _GlobalSearchScreenState();
@@ -25,6 +27,18 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
   final TextEditingController _ctrl = TextEditingController();
   List<SearchHit> _hits = const [];
   bool _searching = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initQ = widget.initialQuery?.trim();
+    if (initQ != null && initQ.isNotEmpty) {
+      _ctrl.text = initQ;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _search(initQ);
+      });
+    }
+  }
 
   @override
   void dispose() {

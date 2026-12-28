@@ -8,7 +8,7 @@ class AppDatabase {
 
   static final AppDatabase instance = AppDatabase._();
 
-  static const int schemaVersion = 2;
+  static const int schemaVersion = 3;
   static const String dbFileName = 'woodquill.db';
 
   Database? _db;
@@ -45,6 +45,9 @@ class AppDatabase {
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _createV2Tables(db);
+        }
+        if (oldVersion < 3) {
+          await _upgradeToV3(db);
         }
       },
     );
@@ -125,8 +128,12 @@ class AppDatabase {
         plain_text TEXT NOT NULL DEFAULT '',
         is_pinned INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 0,
+        parent_id TEXT,
+        graph_x REAL,
+        graph_y REAL,
         updated_at INTEGER NOT NULL,
-        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+        FOREIGN KEY (parent_id) REFERENCES codex_entries(id) ON DELETE SET NULL
       );
     ''');
 
@@ -174,6 +181,7 @@ class AppDatabase {
     );
 
     await _createV2Tables(db);
+    await _createV3Tables(db);
   }
 
   Future<void> _createV2Tables(Database db) async {
@@ -214,6 +222,46 @@ class AppDatabase {
     );
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_versions_chapter ON chapter_versions(chapter_id, sort_order ASC);',
+    );
+  }
+
+  Future<void> _upgradeToV3(Database db) async {
+    final cols = await db.rawQuery('PRAGMA table_info(codex_entries)');
+    final colNames = cols.map((c) => c['name'] as String).toSet();
+    if (!colNames.contains('parent_id')) {
+      await db.execute('ALTER TABLE codex_entries ADD COLUMN parent_id TEXT');
+    }
+    if (!colNames.contains('graph_x')) {
+      await db.execute('ALTER TABLE codex_entries ADD COLUMN graph_x REAL');
+    }
+    if (!colNames.contains('graph_y')) {
+      await db.execute('ALTER TABLE codex_entries ADD COLUMN graph_y REAL');
+    }
+    await _createV3Tables(db);
+  }
+
+  Future<void> _createV3Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS character_relations (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        source_entry_id TEXT NOT NULL,
+        target_entry_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        color_hex TEXT NOT NULL DEFAULT '#9C7A5B',
+        is_bidirectional INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+        FOREIGN KEY (source_entry_id) REFERENCES codex_entries(id) ON DELETE CASCADE,
+        FOREIGN KEY (target_entry_id) REFERENCES codex_entries(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_relations_book ON character_relations(book_id);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_codex_parent ON codex_entries(book_id, parent_id);',
     );
   }
 }

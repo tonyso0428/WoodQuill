@@ -6,6 +6,7 @@ import '../../core/theme/wood_tokens.dart';
 import '../../core/utils/cjk_word_counter.dart';
 import '../../domain/models/entities.dart';
 import '../../providers/app_providers.dart';
+import '../../services/app_preferences.dart';
 import '../cover/book_cover_view.dart';
 import '../cover/cover_canvas_screen.dart';
 import '../import/import_split_screen.dart';
@@ -13,6 +14,8 @@ import '../search/global_search_screen.dart';
 import '../settings/settings_backup_view.dart';
 import '../studio/work_studio_screen.dart';
 import 'create_book_sheet.dart';
+import 'widgets/book_list_tile.dart';
+import 'widgets/bookshelf_3d_view.dart';
 
 class BookshelfHomeScreen extends ConsumerStatefulWidget {
   const BookshelfHomeScreen({super.key});
@@ -381,35 +384,97 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
   Widget _buildBookshelfTab(PaperSkin skin, bool isDark, ThemeData theme) {
     final booksAsync = ref.watch(booksProvider);
     final activeFilter = ref.watch(bookshelfFilterProvider);
+    final settings = ref.watch(appSettingsProvider);
+    final viewMode = settings.bookshelfViewMode;
+
+    void setViewMode(BookshelfViewMode mode) {
+      ref.read(appSettingsProvider.notifier).update(
+            settings.copyWith(bookshelfViewMode: mode),
+          );
+    }
+
+    void openBook(Book book) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => WorkStudioScreen(bookId: book.id),
+        ),
+      );
+    }
 
     return Column(
       children: [
         Divider(height: 1, color: WoodTokens.dividerFor(skin)),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.fromLTRB(18, 12, 18, 8),
+        // Filter pills on left + clean 3-mode view switcher on right
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 14, 8),
           child: Row(
             children: [
-              _FilterPill(
-                label: '全部',
-                selected: activeFilter == null,
-                skin: skin,
-                onTap: () =>
-                    ref.read(bookshelfFilterProvider.notifier).state = null,
-              ),
-              const SizedBox(width: 8),
-              ...SerialStatus.values.map((s) {
-                return Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: _FilterPill(
-                    label: s.label,
-                    selected: activeFilter == s,
-                    skin: skin,
-                    onTap: () =>
-                        ref.read(bookshelfFilterProvider.notifier).state = s,
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _FilterPill(
+                        label: '全部',
+                        selected: activeFilter == null,
+                        skin: skin,
+                        onTap: () => ref
+                            .read(bookshelfFilterProvider.notifier)
+                            .state = null,
+                      ),
+                      const SizedBox(width: 6),
+                      ...SerialStatus.values.map((s) {
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: _FilterPill(
+                            label: s.label,
+                            selected: activeFilter == s,
+                            skin: skin,
+                            onTap: () => ref
+                                .read(bookshelfFilterProvider.notifier)
+                                .state = s,
+                          ),
+                        );
+                      }),
+                    ],
                   ),
-                );
-              }),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: WoodTokens.surfaceFor(skin),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ViewModeIcon(
+                      icon: Icons.view_list_rounded,
+                      tooltip: '列表',
+                      selected: viewMode == BookshelfViewMode.list,
+                      skin: skin,
+                      onTap: () => setViewMode(BookshelfViewMode.list),
+                    ),
+                    _ViewModeIcon(
+                      icon: Icons.grid_view_rounded,
+                      tooltip: '网格',
+                      selected: viewMode == BookshelfViewMode.grid,
+                      skin: skin,
+                      onTap: () => setViewMode(BookshelfViewMode.grid),
+                    ),
+                    _ViewModeIcon(
+                      icon: Icons.view_in_ar_rounded,
+                      tooltip: '3D 书架',
+                      selected: viewMode == BookshelfViewMode.shelf3d,
+                      skin: skin,
+                      onTap: () => setViewMode(BookshelfViewMode.shelf3d),
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
@@ -426,114 +491,111 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
                 return _buildEmptyBookshelf(skin, theme, allBooks.isEmpty);
               }
 
-              return LayoutBuilder(
-                builder: (context, constraints) {
-                  final cols = constraints.maxWidth >= 720
-                      ? 4
-                      : (constraints.maxWidth >= 520 ? 3 : 2);
-                  final rows = <List<Book>>[];
-                  for (var i = 0; i < books.length; i += cols) {
-                    rows.add(
-                      books.sublist(i, math.min(i + cols, books.length)),
-                    );
-                  }
-
+              switch (viewMode) {
+                case BookshelfViewMode.list:
                   return ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(18, 14, 18, 100),
-                    itemCount: rows.length,
-                    itemBuilder: (_, rowIdx) {
-                      final rowBooks = rows[rowIdx];
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 26),
-                        child: Column(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                children: [
-                                  for (var c = 0; c < cols; c++) ...[
-                                    if (c > 0) const SizedBox(width: 24),
-                                    Expanded(
-                                      child: c < rowBooks.length
-                                          ? GestureDetector(
-                                              onTap: () {
-                                                Navigator.push(
-                                                  context,
-                                                  MaterialPageRoute(
-                                                    builder: (_) =>
-                                                        WorkStudioScreen(
-                                                      bookId: rowBooks[c].id,
-                                                    ),
+                    padding: const EdgeInsets.only(bottom: 100),
+                    itemCount: books.length,
+                    itemBuilder: (_, i) => BookListTile(
+                      book: books[i],
+                      skin: skin,
+                      onTap: () => openBook(books[i]),
+                      onLongPress: () => _showBookLongPressMenu(books[i]),
+                    ),
+                  );
+
+                case BookshelfViewMode.shelf3d:
+                  return Bookshelf3DView(
+                    books: books,
+                    skin: skin,
+                    onOpenBook: openBook,
+                    onLongPressBook: _showBookLongPressMenu,
+                  );
+
+                case BookshelfViewMode.grid:
+                  return LayoutBuilder(
+                    builder: (context, constraints) {
+                      final cols = constraints.maxWidth >= 720
+                          ? 5
+                          : (constraints.maxWidth >= 520 ? 4 : 3);
+                      final rows = <List<Book>>[];
+                      for (var i = 0; i < books.length; i += cols) {
+                        rows.add(
+                          books.sublist(i, math.min(i + cols, books.length)),
+                        );
+                      }
+
+                      return ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
+                        itemCount: rows.length,
+                        itemBuilder: (_, rowIdx) {
+                          final rowBooks = rows[rowIdx];
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 22),
+                            child: Column(
+                              children: [
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 6),
+                                  child: Row(
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      for (var c = 0; c < cols; c++) ...[
+                                        if (c > 0) const SizedBox(width: 14),
+                                        Expanded(
+                                          child: c < rowBooks.length
+                                              ? GestureDetector(
+                                                  onTap: () =>
+                                                      openBook(rowBooks[c]),
+                                                  onLongPress: () =>
+                                                      _showBookLongPressMenu(
+                                                          rowBooks[c]),
+                                                  child: BookCoverView(
+                                                    book: rowBooks[c],
+                                                    borderRadius: 9,
+                                                    elevation: 4,
                                                   ),
-                                                );
-                                              },
-                                              onLongPress: () =>
-                                                  _showBookLongPressMenu(
-                                                      rowBooks[c]),
-                                              child: BookCoverView(
-                                                book: rowBooks[c],
-                                              ),
-                                            )
-                                          : const SizedBox.shrink(),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            BirchWoodShelfLedge(isDark: isDark),
-                            const SizedBox(height: 10),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 6),
-                              child: Row(
-                                children: [
-                                  for (var c = 0; c < cols; c++) ...[
-                                    if (c > 0) const SizedBox(width: 20),
-                                    Expanded(
-                                      child: c < rowBooks.length
-                                          ? Center(
-                                              child: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 10,
-                                                  vertical: 4,
-                                                ),
-                                                decoration: BoxDecoration(
-                                                  color: WoodTokens.surfaceFor(skin)
-                                                      .withValues(alpha: 0.72),
-                                                  borderRadius:
-                                                      BorderRadius.circular(12),
-                                                  border: Border.all(
-                                                    color: WoodTokens.dividerFor(
-                                                        skin),
-                                                    width: 0.8,
-                                                  ),
-                                                ),
-                                                child: Text(
-                                                  '${CjkWordCounter.formatCompact(rowBooks[c].totalWordCount)} · ${CjkWordCounter.formatRelativeTime(rowBooks[c].updatedAt)}',
+                                                )
+                                              : const SizedBox.shrink(),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                BirchWoodShelfLedge(isDark: isDark),
+                                const SizedBox(height: 8),
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 4),
+                                  child: Row(
+                                    children: [
+                                      for (var c = 0; c < cols; c++) ...[
+                                        if (c > 0) const SizedBox(width: 12),
+                                        Expanded(
+                                          child: c < rowBooks.length
+                                              ? Text(
+                                                  CjkWordCounter.formatCompact(
+                                                      rowBooks[c].totalWordCount),
+                                                  textAlign: TextAlign.center,
                                                   maxLines: 1,
                                                   overflow: TextOverflow.ellipsis,
                                                   style: theme.textTheme.bodySmall
-                                                      ?.copyWith(
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w500,
-                                                  ),
-                                                ),
-                                              ),
-                                            )
-                                          : const SizedBox.shrink(),
-                                    ),
-                                  ],
-                                ],
-                              ),
+                                                      ?.copyWith(fontSize: 11),
+                                                )
+                                              : const SizedBox.shrink(),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
+                          );
+                        },
                       );
                     },
                   );
-                },
-              );
+              }
             },
           ),
         ),
@@ -739,6 +801,46 @@ class _FilterPill extends StatelessWidget {
             color: fg,
             fontSize: 13.5,
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ViewModeIcon extends StatelessWidget {
+  const _ViewModeIcon({
+    required this.icon,
+    required this.tooltip,
+    required this.selected,
+    required this.skin,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final bool selected;
+  final PaperSkin skin;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? WoodTokens.cardFor(skin) : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Icon(
+            icon,
+            size: 18,
+            color: selected
+                ? WoodTokens.accentTerracotta
+                : WoodTokens.subtleInkFor(skin),
           ),
         ),
       ),

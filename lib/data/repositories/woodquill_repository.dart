@@ -543,6 +543,7 @@ class WoodQuillRepository {
     String? contentDeltaJson,
     String plainText = '',
     bool isPinned = false,
+    String? parentId,
   }) async {
     final db = await _db;
     final entry = CodexEntry(
@@ -556,6 +557,7 @@ class WoodQuillRepository {
           RichDocument.fromPlainText(plainText).toDeltaJson(),
       plainText: plainText,
       isPinned: isPinned,
+      parentId: parentId,
       updatedAt: DateTime.now(),
     );
     await db.insert('codex_entries', entry.toDbMap());
@@ -1099,6 +1101,236 @@ class WoodQuillRepository {
         );
       }
     }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-Chapter Lossless Merge (多章节合并)
+  // ---------------------------------------------------------------------------
+
+  /// Merges 2+ selected [orderedChapters] into a single new chapter while
+  /// preserving every inline rich-text run (bold, italic, underline, colors, sizes).
+  /// Optionally keeps each original chapter title as a bold divider heading and
+  /// safely moves merged source chapters into trash (`is_deleted = 1`).
+  Future<Chapter> mergeChapters({
+    required String bookId,
+    required List<Chapter> orderedChapters,
+    required String mergedTitle,
+    bool includeSubHeadings = true,
+    bool moveOriginalsToTrash = true,
+  }) async {
+    if (orderedChapters.length < 2) {
+      throw ArgumentError('至少需要选择两个章节进行合并');
+    }
+
+    final mergedRuns = <RichTextRun>[];
+    for (var i = 0; i < orderedChapters.length; i++) {
+      final ch = orderedChapters[i];
+      if (i > 0) {
+        mergedRuns.add(const RichTextRun(text: '\n\n'));
+      }
+      if (includeSubHeadings) {
+        mergedRuns.add(
+          RichTextRun(
+            text: ch.title,
+            style: const RichRunStyle(bold: true),
+          ),
+        );
+        mergedRuns.add(const RichTextRun(text: '\n\n'));
+      }
+      final doc = RichDocument.fromDeltaJson(ch.contentDeltaJson);
+      mergedRuns.addAll(doc.runs);
+    }
+
+    final mergedDoc = RichDocument(mergedRuns);
+    final plain = mergedDoc.plainText;
+    final deltaJson = mergedDoc.toDeltaJson();
+    final wc = CjkWordCounter.count(plain);
+    final now = DateTime.now();
+    final first = orderedChapters.first;
+
+    final newChapter = Chapter(
+      id: _uuid.v4(),
+      bookId: bookId,
+      volumeId: first.volumeId,
+      title: mergedTitle.trim().isEmpty ? first.title : mergedTitle.trim(),
+      contentDeltaJson: deltaJson,
+      plainText: plain,
+      wordCount: wc,
+      sortOrder: first.sortOrder,
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    final db = await _db;
+    await db.transaction((txn) async {
+      await txn.insert('chapters', newChapter.toDbMap());
+
+      if (moveOriginalsToTrash) {
+        for (final src in orderedChapters) {
+          await txn.update(
+            'chapters',
+            {
+              'is_deleted': 1,
+              'updated_at': now.millisecondsSinceEpoch,
+            },
+            where: 'id = ?',
+            whereArgs: [src.id],
+          );
+        }
+      }
+
+      // Normalize sort_order cleanly for remaining active chapters
+      final activeRows = await txn.query(
+        'chapters',
+        columns: ['id'],
+        where: 'book_id = ? AND is_deleted = 0',
+        whereArgs: [bookId],
+        orderBy: 'sort_order ASC, created_at ASC',
+      );
+      for (var i = 0; i < activeRows.length; i++) {
+        await txn.update(
+          'chapters',
+          {'sort_order': i},
+          where: 'id = ?',
+          whereArgs: [activeRows[i]['id']],
+        );
+      }
+
+      await _recalculateBookWordCount(
+        txn,
+        bookId,
+        touchUpdatedAtMs: now.millisecondsSinceEpoch,
+      );
+    });
+
+    return (await getChapterById(newChapter.id))!;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Character Relations & Graph Coordinates (人物关系图)
+  // ---------------------------------------------------------------------------
+
+  Future<List<CharacterRelation>> getCharacterRelations(String bookId) async {
+    final db = await _db;
+    final rows = await db.query(
+      'character_relations',
+      where: 'book_id = ?',
+      whereArgs: [bookId],
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(CharacterRelation.fromDbMap).toList();
+  }
+
+  Future<List<CharacterRelation>> getRelationsForEntry(String entryId) async {
+    final db = await _db;
+    final rows = await db.query(
+      'character_relations',
+      where: 'source_entry_id = ? OR target_entry_id = ?',
+      whereArgs: [entryId, entryId],
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(CharacterRelation.fromDbMap).toList();
+  }
+
+  Future<CharacterRelation> createCharacterRelation({
+    required String bookId,
+    required String sourceEntryId,
+    required String targetEntryId,
+    required String label,
+    String colorHex = '#9C7A5B',
+    bool isBidirectional = false,
+  }) async {
+    final rel = CharacterRelation(
+      id: _uuid.v4(),
+      bookId: bookId,
+      sourceEntryId: sourceEntryId,
+      targetEntryId: targetEntryId,
+      label: label.trim().isEmpty ? '相关' : label.trim(),
+      colorHex: colorHex,
+      isBidirectional: isBidirectional,
+      createdAt: DateTime.now(),
+    );
+    final db = await _db;
+    await db.insert('character_relations', rel.toDbMap());
+    return rel;
+  }
+
+  Future<void> updateCharacterRelation(CharacterRelation relation) async {
+    final db = await _db;
+    await db.update(
+      'character_relations',
+      relation.toDbMap(),
+      where: 'id = ?',
+      whereArgs: [relation.id],
+    );
+  }
+
+  Future<void> deleteCharacterRelation(String relationId) async {
+    final db = await _db;
+    await db.delete(
+      'character_relations',
+      where: 'id = ?',
+      whereArgs: [relationId],
+    );
+  }
+
+  Future<void> updateCodexGraphPosition(
+    String entryId,
+    double x,
+    double y,
+  ) async {
+    final db = await _db;
+    await db.update(
+      'codex_entries',
+      {'graph_x': x, 'graph_y': y},
+      where: 'id = ?',
+      whereArgs: [entryId],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hierarchical Lore Tree (层级设定树)
+  // ---------------------------------------------------------------------------
+
+  /// Returns true if setting [proposedParentId] as the parent of [entryId] would form a cycle.
+  bool wouldCreateCodexCycle(
+    List<CodexEntry> allEntries,
+    String entryId,
+    String? proposedParentId,
+  ) {
+    if (proposedParentId == null) return false;
+    if (proposedParentId == entryId) return true;
+    final parentMap = {for (final e in allEntries) e.id: e.parentId};
+    String? cursor = proposedParentId;
+    final visited = <String>{entryId};
+    while (cursor != null) {
+      if (visited.contains(cursor)) return true;
+      visited.add(cursor);
+      cursor = parentMap[cursor];
+    }
+    return false;
+  }
+
+  Future<bool> updateCodexParent({
+    required String bookId,
+    required String entryId,
+    required String? newParentId,
+  }) async {
+    final all = await getCodexEntries(bookId);
+    if (wouldCreateCodexCycle(all, entryId, newParentId)) {
+      return false;
+    }
+    final db = await _db;
+    await db.update(
+      'codex_entries',
+      {
+        'parent_id': newParentId,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'id = ?',
+      whereArgs: [entryId],
+    );
     return true;
   }
 }

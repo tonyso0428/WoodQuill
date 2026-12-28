@@ -464,6 +464,9 @@ class CodexEntry {
     this.plainText = '',
     this.isPinned = false,
     this.sortOrder = 0,
+    this.parentId,
+    this.graphX,
+    this.graphY,
     required this.updatedAt,
   });
 
@@ -477,6 +480,9 @@ class CodexEntry {
   final String plainText;
   final bool isPinned;
   final int sortOrder;
+  final String? parentId;
+  final double? graphX;
+  final double? graphY;
   final DateTime updatedAt;
 
   CodexEntry copyWith({
@@ -488,6 +494,11 @@ class CodexEntry {
     String? plainText,
     bool? isPinned,
     int? sortOrder,
+    String? parentId,
+    bool clearParentId = false,
+    double? graphX,
+    double? graphY,
+    bool clearGraphPosition = false,
     DateTime? updatedAt,
   }) =>
       CodexEntry(
@@ -501,6 +512,9 @@ class CodexEntry {
         plainText: plainText ?? this.plainText,
         isPinned: isPinned ?? this.isPinned,
         sortOrder: sortOrder ?? this.sortOrder,
+        parentId: clearParentId ? null : (parentId ?? this.parentId),
+        graphX: clearGraphPosition ? null : (graphX ?? this.graphX),
+        graphY: clearGraphPosition ? null : (graphY ?? this.graphY),
         updatedAt: updatedAt ?? this.updatedAt,
       );
 
@@ -515,6 +529,9 @@ class CodexEntry {
         'plain_text': plainText,
         'is_pinned': isPinned ? 1 : 0,
         'sort_order': sortOrder,
+        'parent_id': parentId,
+        'graph_x': graphX,
+        'graph_y': graphY,
         'updated_at': updatedAt.millisecondsSinceEpoch,
       };
 
@@ -530,8 +547,77 @@ class CodexEntry {
         plainText: map['plain_text'] as String? ?? '',
         isPinned: (map['is_pinned'] as int? ?? 0) == 1,
         sortOrder: (map['sort_order'] as num?)?.toInt() ?? 0,
+        parentId: map['parent_id'] as String?,
+        graphX: (map['graph_x'] as num?)?.toDouble(),
+        graphY: (map['graph_y'] as num?)?.toDouble(),
         updatedAt: DateTime.fromMillisecondsSinceEpoch(
           (map['updated_at'] as num?)?.toInt() ?? 0,
+        ),
+      );
+}
+
+@immutable
+class CharacterRelation {
+  const CharacterRelation({
+    required this.id,
+    required this.bookId,
+    required this.sourceEntryId,
+    required this.targetEntryId,
+    required this.label,
+    this.colorHex = '#9C7A5B',
+    this.isBidirectional = false,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String bookId;
+  final String sourceEntryId;
+  final String targetEntryId;
+  final String label;
+  final String colorHex;
+  final bool isBidirectional;
+  final DateTime createdAt;
+
+  CharacterRelation copyWith({
+    String? sourceEntryId,
+    String? targetEntryId,
+    String? label,
+    String? colorHex,
+    bool? isBidirectional,
+  }) =>
+      CharacterRelation(
+        id: id,
+        bookId: bookId,
+        sourceEntryId: sourceEntryId ?? this.sourceEntryId,
+        targetEntryId: targetEntryId ?? this.targetEntryId,
+        label: label ?? this.label,
+        colorHex: colorHex ?? this.colorHex,
+        isBidirectional: isBidirectional ?? this.isBidirectional,
+        createdAt: createdAt,
+      );
+
+  Map<String, dynamic> toDbMap() => {
+        'id': id,
+        'book_id': bookId,
+        'source_entry_id': sourceEntryId,
+        'target_entry_id': targetEntryId,
+        'label': label,
+        'color_hex': colorHex,
+        'is_bidirectional': isBidirectional ? 1 : 0,
+        'created_at': createdAt.millisecondsSinceEpoch,
+      };
+
+  factory CharacterRelation.fromDbMap(Map<String, dynamic> map) =>
+      CharacterRelation(
+        id: map['id'] as String,
+        bookId: map['book_id'] as String,
+        sourceEntryId: map['source_entry_id'] as String,
+        targetEntryId: map['target_entry_id'] as String,
+        label: map['label'] as String? ?? '相关',
+        colorHex: map['color_hex'] as String? ?? '#9C7A5B',
+        isBidirectional: (map['is_bidirectional'] as int? ?? 0) == 1,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(
+          (map['created_at'] as num?)?.toInt() ?? 0,
         ),
       );
 }

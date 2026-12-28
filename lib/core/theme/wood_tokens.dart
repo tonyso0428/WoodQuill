@@ -39,9 +39,22 @@ class WoodTokens {
   static const Color paperCard = Color(0xFFFFFCF7);
 
   static const Color woodBirchLight = Color(0xFFD8BE9E);
+  static const Color woodBirch = woodBirchLight;
   static const Color woodBirchEdge = Color(0xFFC5A680);
   static const Color woodOakWarm = Color(0xFF9C7A5B);
   static const Color woodDivider = Color(0xFFE5D8C6);
+
+  static Color fromHex(String hex, {Color fallback = woodOakWarm}) {
+    final cleaned = hex.replaceAll('#', '').trim();
+    if (cleaned.length == 6) {
+      final parsed = int.tryParse('FF$cleaned', radix: 16);
+      if (parsed != null) return Color(parsed);
+    } else if (cleaned.length == 8) {
+      final parsed = int.tryParse(cleaned, radix: 16);
+      if (parsed != null) return Color(parsed);
+    }
+    return fallback;
+  }
 
   static const Color inkEspresso = Color(0xFF2F2A26);
   static const Color inkWarmGray = Color(0xFF7A6F66);

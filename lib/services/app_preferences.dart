@@ -2,10 +2,28 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/theme/wood_tokens.dart';
 
+enum BookshelfViewMode {
+  list('list', '列表'),
+  grid('grid', '网格'),
+  shelf3d('shelf3d', '3D 书架');
+
+  const BookshelfViewMode(this.key, this.label);
+  final String key;
+  final String label;
+
+  static BookshelfViewMode fromKey(String? key) {
+    return BookshelfViewMode.values.firstWhere(
+      (e) => e.key == key,
+      orElse: () => BookshelfViewMode.list,
+    );
+  }
+}
+
 @immutable
 class AppSettings {
   const AppSettings({
     this.paperSkin = PaperSkin.cream,
+    this.bookshelfViewMode = BookshelfViewMode.list,
     this.preferCornerQuotes = true, // 「」 vs “”
     this.autoIndentOnEnter = true,
     this.includePunctuationInWordCount = true,
@@ -16,6 +34,7 @@ class AppSettings {
   });
 
   final PaperSkin paperSkin;
+  final BookshelfViewMode bookshelfViewMode;
   final bool preferCornerQuotes;
   final bool autoIndentOnEnter;
   final bool includePunctuationInWordCount;
@@ -29,6 +48,7 @@ class AppSettings {
 
   AppSettings copyWith({
     PaperSkin? paperSkin,
+    BookshelfViewMode? bookshelfViewMode,
     bool? preferCornerQuotes,
     bool? autoIndentOnEnter,
     bool? includePunctuationInWordCount,
@@ -39,6 +59,7 @@ class AppSettings {
   }) {
     return AppSettings(
       paperSkin: paperSkin ?? this.paperSkin,
+      bookshelfViewMode: bookshelfViewMode ?? this.bookshelfViewMode,
       preferCornerQuotes: preferCornerQuotes ?? this.preferCornerQuotes,
       autoIndentOnEnter: autoIndentOnEnter ?? this.autoIndentOnEnter,
       includePunctuationInWordCount:
@@ -53,6 +74,7 @@ class AppSettings {
 
 class AppPreferencesService {
   static const _kPaperSkin = 'paper_skin';
+  static const _kBookshelfView = 'bookshelf_view_mode';
   static const _kCornerQuotes = 'prefer_corner_quotes';
   static const _kAutoIndent = 'auto_indent_on_enter';
   static const _kIncludePunct = 'include_punctuation_wc';
@@ -70,6 +92,7 @@ class AppPreferencesService {
     );
     return AppSettings(
       paperSkin: skin,
+      bookshelfViewMode: BookshelfViewMode.fromKey(prefs.getString(_kBookshelfView)),
       preferCornerQuotes: prefs.getBool(_kCornerQuotes) ?? true,
       autoIndentOnEnter: prefs.getBool(_kAutoIndent) ?? true,
       includePunctuationInWordCount: prefs.getBool(_kIncludePunct) ?? true,
@@ -83,6 +106,7 @@ class AppPreferencesService {
   Future<void> save(AppSettings settings) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kPaperSkin, settings.paperSkin.name);
+    await prefs.setString(_kBookshelfView, settings.bookshelfViewMode.key);
     await prefs.setBool(_kCornerQuotes, settings.preferCornerQuotes);
     await prefs.setBool(_kAutoIndent, settings.autoIndentOnEnter);
     await prefs.setBool(_kIncludePunct, settings.includePunctuationInWordCount);
