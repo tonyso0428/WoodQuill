@@ -5,14 +5,14 @@ import '../../../core/utils/cjk_word_counter.dart';
 import '../../../domain/models/entities.dart';
 import 'book_3d_widget.dart';
 
-/// Interactive 3D Stacked-Spine Light-Novel Bookshelf:
-/// - Displays books lined up in an oblique 3D stack so every book's vertical
-///   spine is clearly visible, while the focused book smoothly lifts up &
-///   forward out of the row to showcase both its cover and spine.
-/// - Supports horizontal swipe on the shelf, tapping any spine in the stack,
-///   and a crisp bottom scrubber slider with `<` / `>` controls and `01 / N` badge.
-/// - Toggleable 360-degree free-rotation mode to inspect custom front cover,
-///   spine, layered cream pages, and back cover.
+/// Interactive 3D Library-Spine Light-Novel Bookshelf:
+/// - Books stand tightly packed in an oblique 3D library row (`rotationY < 0`,
+///   `rotationX > 0`) so EVERY book faces its numbered upright vertical spine
+///   toward the reader while hiding right-hand white paper edges behind its neighbor.
+/// - The currently focused book gently lifts up and angles forward (`rotationY ≈ -0.68`)
+///   so both its left spine title AND angled front cover are showcased simultaneously.
+/// - Entering "3D 旋转" mode opens at the crisp spine-forward 3D showcase angle
+///   (`rotationY = -1.36`) with full 360-degree drag rotation and front/back flip.
 class Bookshelf3DView extends StatefulWidget {
   const Bookshelf3DView({
     super.key,
@@ -20,12 +20,14 @@ class Bookshelf3DView extends StatefulWidget {
     required this.skin,
     required this.onOpenBook,
     required this.onLongPressBook,
+    this.onEditCover,
   });
 
   final List<Book> books;
   final PaperSkin skin;
   final ValueChanged<Book> onOpenBook;
   final ValueChanged<Book> onLongPressBook;
+  final ValueChanged<Book>? onEditCover;
 
   @override
   State<Bookshelf3DView> createState() => _Bookshelf3DViewState();
@@ -33,6 +35,12 @@ class Bookshelf3DView extends StatefulWidget {
 
 class _Bookshelf3DViewState extends State<Bookshelf3DView>
     with TickerProviderStateMixin {
+  static const double _focusedRotY = -0.68;
+  static const double _rowSpineRotY = -1.16;
+  static const double _shelfTiltX = 0.13;
+  static const double _inspectDefaultRotY = -1.36;
+  static const double _inspectDefaultRotX = 0.08;
+
   late AnimationController _scrollAnimCtrl;
   late AnimationController _inspectSpringCtrl;
 
@@ -42,12 +50,12 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
 
   // Interactive 360-degree 3D inspect state
   bool _inspectMode = false;
-  double _inspectRotY = 0.42;
-  double _inspectRotX = -0.06;
-  double _inspectStartY = 0.42;
-  double _inspectStartX = -0.06;
-  double _inspectTargetY = 0.42;
-  double _inspectTargetX = -0.06;
+  double _inspectRotY = _inspectDefaultRotY;
+  double _inspectRotX = _inspectDefaultRotX;
+  double _inspectStartY = _inspectDefaultRotY;
+  double _inspectStartX = _inspectDefaultRotX;
+  double _inspectTargetY = _inspectDefaultRotY;
+  double _inspectTargetX = _inspectDefaultRotX;
 
   int get _focusedIndex {
     if (widget.books.isEmpty) return 0;
@@ -124,16 +132,23 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
     });
     if (_inspectMode) {
       _animateScrollTo(_focusedIndex.toDouble());
-      _animateInspectAngle(0.42, -0.06);
+      _animateInspectAngle(_inspectDefaultRotY, _inspectDefaultRotX);
     } else {
-      _animateInspectAngle(0.42, -0.06);
+      _animateInspectAngle(_inspectDefaultRotY, _inspectDefaultRotX);
     }
   }
 
-  void _flipFrontBack() {
-    final norm = _inspectRotY.abs() % (2 * math.pi);
-    final showingBack = norm > math.pi / 2 && norm < 3 * math.pi / 2;
-    _animateInspectAngle(showingBack ? 0.42 : math.pi - 0.3, -0.06);
+  void _cycleInspectFace() {
+    // Smoothly cycles: Spine (-1.36) -> Front Cover (-0.42) -> Back Cover (-2.68)
+    final norm = _inspectRotY % (2 * math.pi);
+    final signed = norm > math.pi ? norm - 2 * math.pi : (norm < -math.pi ? norm + 2 * math.pi : norm);
+    if ((signed - _inspectDefaultRotY).abs() < 0.45) {
+      _animateInspectAngle(-0.42, 0.08);
+    } else if (signed > -0.95 && signed < 0.95) {
+      _animateInspectAngle(-2.68, 0.08);
+    } else {
+      _animateInspectAngle(_inspectDefaultRotY, _inspectDefaultRotX);
+    }
   }
 
   @override
@@ -150,13 +165,13 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
         Expanded(
           child: _inspectMode
               ? _buildSingleInspectStage(focusedBook, focusedIdx)
-              : _buildStackedSpineStage(total),
+              : _buildLibrarySpineStage(total),
         ),
 
-        // Scrubber slider + `<` / `>` + `01 / N` bar (when not in 360 inspect mode)
+        // Bottom scrubber bar (`<` + Slider + `>` + `01 / N`)
         if (!_inspectMode && total > 1)
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Row(
               children: [
                 IconButton(
@@ -188,8 +203,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
                         _scrollAnimCtrl.stop();
                         setState(() => _scrollPos = v);
                       },
-                      onChangeEnd: (v) =>
-                          _animateScrollTo(v.roundToDouble()),
+                      onChangeEnd: (v) => _animateScrollTo(v.roundToDouble()),
                     ),
                   ),
                 ),
@@ -221,7 +235,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
             ),
           ),
 
-        // Focused book compact info & actions
+        // Focused book clean info & centered unobstructed action buttons
         Padding(
           padding: const EdgeInsets.fromLTRB(24, 2, 24, 20),
           child: Column(
@@ -278,11 +292,30 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
                           borderRadius: BorderRadius.circular(18),
                         ),
                       ),
-                      onPressed: _flipFrontBack,
-                      child:
-                          const Text('翻转封面/封底', style: TextStyle(fontSize: 13)),
+                      onPressed: _cycleInspectFace,
+                      child: const Text(
+                        '切换书脊/封面/封底',
+                        style: TextStyle(fontSize: 13),
+                      ),
                     )
-                  else
+                  else ...[
+                    if (widget.onEditCover != null) ...[
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                        ),
+                        onPressed: () => widget.onEditCover!(focusedBook),
+                        icon: const Icon(Icons.palette_outlined, size: 16),
+                        label: const Text('装帧', style: TextStyle(fontSize: 13)),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
                     FilledButton(
                       style: FilledButton.styleFrom(
                         backgroundColor: WoodTokens.accentTerracotta,
@@ -298,6 +331,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
                       onPressed: () => widget.onOpenBook(focusedBook),
                       child: const Text('翻开', style: TextStyle(fontSize: 13)),
                     ),
+                  ],
                 ],
               ),
             ],
@@ -307,34 +341,33 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
     );
   }
 
-  /// Stacked spine shelf layout: focused book lifts up & forward at left-center
-  /// while subsequent books line up tightly behind/to its right showing their spines.
-  Widget _buildStackedSpineStage(int total) {
+  /// Oblique 3D library spine shelf matching Bunko reference:
+  /// Drawn in ascending index order (`startIdx -> endIdx`) because under negative
+  /// `rotationY`, each book to the right sits closer to the camera along the shelf
+  /// so its crisp left spine naturally masks the previous book's right-hand cover edge!
+  Widget _buildLibrarySpineStage(int total) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.maxWidth;
         final h = constraints.maxHeight;
-        final bookW = (w * 0.36).clamp(124.0, 156.0).toDouble();
-        final maxH = math.max(168.0, math.min(224.0, h * 0.62));
-        final bookH = (bookW * 1.36).clamp(168.0, maxH).toDouble();
+        final bookW = (w * 0.37).clamp(126.0, 156.0).toDouble();
+        final maxH = math.max(176.0, math.min(234.0, h * 0.64));
+        final bookH = (bookW * 1.38).clamp(176.0, maxH).toDouble();
         final centerX = w * 0.5;
-        final centerY = h * 0.52;
+        final centerY = h * 0.50;
 
-        // Collect visible indices around _scrollPos
         final startIdx = math.max(0, _scrollPos.floor() - 1);
         final endIdx = math.min(total - 1, _scrollPos.ceil() + 7);
 
-        // Draw back-to-front: highest index (furthest right in stack) first,
-        // down to the active lifted book on top.
-        final renderIndices = <int>[];
-        for (var i = endIdx; i >= startIdx; i--) {
-          renderIndices.add(i);
-        }
+        // Ascending order: Book i+1's spine sits cleanly in front of Book i's right cover edge
+        final renderIndices = <int>[
+          for (var i = startIdx; i <= endIdx; i++) i,
+        ];
 
-        // Single book centers cleanly; multiple books align nicely like the bunko stack
-        final baseLeftShift = total == 1 ? 0.0 : -(w * 0.16).clamp(44.0, 74.0);
-        final firstNeighborStep = (bookW * 0.54).clamp(68.0, 88.0);
-        final spinePackStep = (bookW * 0.25).clamp(32.0, 42.0);
+        final baseLeftShift =
+            total == 1 ? 0.0 : -(w * 0.18).clamp(52.0, 84.0).toDouble();
+        final firstNeighborStep = (bookW * 0.56).clamp(72.0, 92.0).toDouble();
+        final spinePackStep = (bookW * 0.245).clamp(32.0, 40.0).toDouble();
 
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -342,7 +375,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
           onHorizontalDragUpdate: (details) {
             if (total <= 1) return;
             setState(() {
-              _scrollPos = (_scrollPos - details.delta.dx / 92.0)
+              _scrollPos = (_scrollPos - details.delta.dx / 88.0)
                   .clamp(0.0, (total - 1).toDouble());
             });
           },
@@ -350,9 +383,9 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
             if (total <= 1) return;
             final vx = details.primaryVelocity ?? 0;
             var target = _scrollPos.round().toDouble();
-            if (vx < -260) {
+            if (vx < -240) {
               target = _scrollPos.ceil().toDouble();
-            } else if (vx > 260) {
+            } else if (vx > 240) {
               target = _scrollPos.floor().toDouble();
             }
             _animateScrollTo(target);
@@ -361,7 +394,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
             clipBehavior: Clip.none,
             children: [
               for (final idx in renderIndices)
-                _buildStackedBookItem(
+                _buildLibraryBookItem(
                   index: idx,
                   book: widget.books[idx],
                   bookW: bookW,
@@ -379,7 +412,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
     );
   }
 
-  Widget _buildStackedBookItem({
+  Widget _buildLibraryBookItem({
     required int index,
     required Book book,
     required double bookW,
@@ -401,28 +434,30 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
     double opacity = 1.0;
 
     if (diff >= 0) {
-      // Blend smoothly from pulled-up active book (diff == 0) into stacked row (diff >= 1)
+      // Smoothly transition from lifted active book (diff == 0) into tightly packed
+      // upright spine library row (diff >= 1)
       final liftBlend = diff.clamp(0.0, 1.0);
       final stackExtra = (diff - 1.0).clamp(0.0, 10.0);
 
       dx = baseLeftShift +
           liftBlend * firstNeighborStep +
           stackExtra * spinePackStep;
-      dy = -34.0 + liftBlend * 56.0 + stackExtra * 5.5;
-      rotY = 0.60 + liftBlend * 0.24; // 0.60 rad focused -> 0.84 rad showing full spine
-      rotX = -0.055;
-      scale = (1.03 - liftBlend * 0.05 - stackExtra * 0.008).clamp(0.84, 1.04);
+      dy = -44.0 + liftBlend * 66.0 + stackExtra * 5.0;
+      // Negative rotationY exposes the LEFT SPINE + TOP PAGES cleanly and hides right paper edge
+      rotY = _focusedRotY + liftBlend * (_rowSpineRotY - _focusedRotY);
+      rotX = _shelfTiltX;
+      scale = (1.03 - liftBlend * 0.04 - stackExtra * 0.006).clamp(0.88, 1.04);
       if (diff > 5.5) {
         opacity = (1.0 - (diff - 5.5) / 2.0).clamp(0.0, 1.0);
       }
     } else {
-      // Scrolled past to the left: slide smoothly up-left & fade away
+      // Scrolled past to the left: smoothly glide up-left & fade out
       final backT = (-diff).clamp(0.0, 1.2);
       dx = baseLeftShift - backT * 115.0;
-      dy = -34.0 - backT * 24.0;
-      rotY = 0.60 - backT * 0.16;
-      rotX = -0.055;
-      scale = 1.03 + backT * 0.04;
+      dy = -44.0 - backT * 24.0;
+      rotY = _focusedRotY + backT * 0.14;
+      rotX = _shelfTiltX;
+      scale = 1.03 + backT * 0.03;
       opacity = (1.0 - backT * 0.95).clamp(0.0, 1.0);
     }
 
@@ -452,7 +487,7 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
               height: bookH,
               rotationY: rotY,
               rotationX: rotX,
-              showContactShadow: diff < 2.2,
+              showContactShadow: diff < 1.6,
             ),
           ),
         ),
@@ -460,12 +495,12 @@ class _Bookshelf3DViewState extends State<Bookshelf3DView>
     );
   }
 
-  /// Centered 360-degree interactive inspection stage for admiring custom front
-  /// cover, spine, layered cream pages, and back cover.
+  /// Centered 360-degree interactive inspection stage starting at the clean
+  /// spine-forward showcase angle (Figure 2).
   Widget _buildSingleInspectStage(Book book, int index) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: _flipFrontBack,
+      onTap: _cycleInspectFace,
       onPanUpdate: (details) {
         _inspectSpringCtrl.stop();
         setState(() {

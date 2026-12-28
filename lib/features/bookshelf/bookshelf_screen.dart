@@ -1,16 +1,20 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/paper_background.dart';
 import '../../core/theme/wood_tokens.dart';
 import '../../core/utils/cjk_word_counter.dart';
+import '../../core/utils/dominant_color_extractor.dart';
 import '../../domain/models/entities.dart';
 import '../../providers/app_providers.dart';
 import '../../services/app_preferences.dart';
+import '../../services/app_update_service.dart';
 import '../cover/book_cover_view.dart';
 import '../cover/cover_canvas_screen.dart';
 import '../import/import_split_screen.dart';
 import '../search/global_search_screen.dart';
+import '../settings/app_update_dialog.dart';
 import '../settings/settings_backup_view.dart';
 import '../studio/work_studio_screen.dart';
 import 'create_book_sheet.dart';
@@ -26,6 +30,57 @@ class BookshelfHomeScreen extends ConsumerStatefulWidget {
 
 class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
   int _navIndex = 0;
+  final Set<String> _backfilledBookIds = {};
+  bool _backfillingCovers = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _runSilentUpdateCheck();
+    });
+  }
+
+  Future<void> _runSilentUpdateCheck() async {
+    final hasUpdate =
+        await ref.read(appUpdateProvider.notifier).checkForUpdates(silent: true);
+    if (hasUpdate && mounted && _navIndex == 0) {
+      await showAppUpdateDialog(context);
+    }
+  }
+
+  Future<void> _backfillCoverDominantColors(List<Book> books) async {
+    if (_backfillingCovers) return;
+    final candidates = books.where((b) {
+      if (b.coverDominantColorHex != null) return false;
+      if (_backfilledBookIds.contains(b.id)) return false;
+      final path = b.fullCoverImagePath ?? b.coverSnapshotPath;
+      return path != null && path.isNotEmpty;
+    }).toList();
+    if (candidates.isEmpty) return;
+
+    _backfillingCovers = true;
+    var updatedAny = false;
+    final repo = ref.read(repositoryProvider);
+    for (final book in candidates) {
+      _backfilledBookIds.add(book.id);
+      final sourcePath = (book.fullCoverImagePath != null &&
+              book.fullCoverImagePath!.isNotEmpty &&
+              File(book.fullCoverImagePath!).existsSync())
+          ? book.fullCoverImagePath!
+          : book.coverSnapshotPath;
+      if (sourcePath == null || !File(sourcePath).existsSync()) continue;
+      final hex = await DominantColorExtractor.extractHexFromFile(sourcePath);
+      if (hex != null) {
+        await repo.updateBook(book.copyWith(coverDominantColorHex: hex));
+        updatedAny = true;
+      }
+    }
+    _backfillingCovers = false;
+    if (updatedAny && mounted) {
+      triggerDataRefresh(ref);
+    }
+  }
 
   Future<void> _handleCreateBook() async {
     final res = await showCreateOrEditBookSheet(context);
@@ -261,9 +316,12 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(appSettingsProvider);
+    final updateState = ref.watch(appUpdateProvider);
     final skin = settings.paperSkin;
     final isDark = skin == PaperSkin.night;
     final theme = Theme.of(context);
+    final is3DShelf =
+        _navIndex == 0 && settings.bookshelfViewMode == BookshelfViewMode.shelf3d;
 
     final titles = ['WoodQuill', '灵感', '设置'];
 
@@ -296,8 +354,17 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
           ),
           actions: [
             if (_navIndex == 0) ...[
+              if (is3DShelf)
+                IconButton(
+                  tooltip: '新建故事',
+                  icon: const Icon(
+                    Icons.add_rounded,
+                    color: WoodTokens.accentTerracotta,
+                  ),
+                  onPressed: _handleCreateBook,
+                ),
               IconButton(
-                tooltip: '导入长文分章',
+                tooltip: '导入文档分章',
                 icon: const Icon(Icons.file_upload_outlined),
                 onPressed: _openImportLongFile,
               ),
@@ -314,15 +381,26 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
             ],
           ],
         ),
-        body: IndexedStack(
-          index: _navIndex,
+        body: Column(
           children: [
-            _buildBookshelfTab(skin, isDark, theme),
-            _buildQuickNotesTab(skin, theme),
-            const SettingsBackupView(),
+            if (updateState.runInBackground &&
+                (updateState.phase == UpdatePhase.downloading ||
+                    updateState.phase == UpdatePhase.verifying ||
+                    updateState.phase == UpdatePhase.readyToInstall))
+              _buildBackgroundUpdateStrip(updateState, skin, theme),
+            Expanded(
+              child: IndexedStack(
+                index: _navIndex,
+                children: [
+                  _buildBookshelfTab(skin, isDark, theme),
+                  _buildQuickNotesTab(skin, theme),
+                  const SettingsBackupView(),
+                ],
+              ),
+            ),
           ],
         ),
-        floatingActionButton: _navIndex == 0
+        floatingActionButton: _navIndex == 0 && !is3DShelf
             ? FloatingActionButton.extended(
                 onPressed: _handleCreateBook,
                 icon: const Icon(Icons.add_rounded),
@@ -355,25 +433,83 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
                 : WoodTokens.accentTerracottaSoft,
             selectedIndex: _navIndex,
             onDestinationSelected: (idx) => setState(() => _navIndex = idx),
-            destinations: const [
-              NavigationDestination(
+            destinations: [
+              const NavigationDestination(
                 icon: Icon(Icons.menu_book_outlined),
                 selectedIcon:
                     Icon(Icons.menu_book_rounded, color: WoodTokens.accentTerracotta),
                 label: '书架',
               ),
-              NavigationDestination(
+              const NavigationDestination(
                 icon: Icon(Icons.lightbulb_outline_rounded),
                 selectedIcon:
                     Icon(Icons.lightbulb_rounded, color: WoodTokens.accentTerracotta),
                 label: '灵感',
               ),
               NavigationDestination(
-                icon: Icon(Icons.tune_rounded),
-                selectedIcon:
-                    Icon(Icons.tune_rounded, color: WoodTokens.accentTerracotta),
+                icon: Badge(
+                  isLabelVisible: updateState.hasUpdateAvailable,
+                  backgroundColor: WoodTokens.accentTerracotta,
+                  child: const Icon(Icons.tune_rounded),
+                ),
+                selectedIcon: Badge(
+                  isLabelVisible: updateState.hasUpdateAvailable,
+                  backgroundColor: WoodTokens.accentTerracotta,
+                  child: const Icon(
+                    Icons.tune_rounded,
+                    color: WoodTokens.accentTerracotta,
+                  ),
+                ),
                 label: '设置',
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBackgroundUpdateStrip(
+    AppUpdateState updateState,
+    PaperSkin skin,
+    ThemeData theme,
+  ) {
+    final ver = updateState.manifest?.versionName ?? '';
+    final label = updateState.phase == UpdatePhase.readyToInstall
+        ? 'v$ver 已下载完成，点击立即覆盖安装'
+        : (updateState.phase == UpdatePhase.verifying
+            ? '正在校验 v$ver 安装包…'
+            : '正在后台下载 v$ver · ${(updateState.progress * 100).round()}%');
+    return Material(
+      color: WoodTokens.surfaceFor(skin),
+      child: InkWell(
+        onTap: () => showAppUpdateDialog(context),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(color: WoodTokens.dividerFor(skin)),
+            ),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.system_update_alt_rounded,
+                size: 16,
+                color: WoodTokens.accentTerracotta,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: WoodTokens.inkFor(skin),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded, size: 18),
             ],
           ),
         ),
@@ -402,12 +538,21 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
       );
     }
 
+    void editBookCover(Book book) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => CoverCanvasScreen(book: book),
+        ),
+      );
+    }
+
     return Column(
       children: [
         Divider(height: 1, color: WoodTokens.dividerFor(skin)),
-        // Filter pills on left + clean 3-mode view switcher on right
+        // Compact non-clipping filter pills on left + clean 3-mode view switcher on right
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 14, 8),
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
           child: Row(
             children: [
               Expanded(
@@ -423,10 +568,10 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
                             .read(bookshelfFilterProvider.notifier)
                             .state = null,
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 4),
                       ...SerialStatus.values.map((s) {
                         return Padding(
-                          padding: const EdgeInsets.only(right: 6),
+                          padding: const EdgeInsets.only(right: 4),
                           child: _FilterPill(
                             label: s.label,
                             selected: activeFilter == s,
@@ -483,6 +628,18 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
             loading: () => const Center(child: CircularProgressIndicator()),
             error: (e, _) => Center(child: Text('加载失败：$e')),
             data: (allBooks) {
+              // Automatically backfill dominant cover color for legacy books with uploaded covers
+              if (!_backfillingCovers &&
+                  allBooks.any((b) =>
+                      b.coverDominantColorHex == null &&
+                      !_backfilledBookIds.contains(b.id) &&
+                      (b.fullCoverImagePath != null ||
+                          b.coverSnapshotPath != null))) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  _backfillCoverDominantColors(allBooks);
+                });
+              }
+
               final books = activeFilter == null
                   ? allBooks
                   : allBooks.where((b) => b.serialStatus == activeFilter).toList();
@@ -494,7 +651,7 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
               switch (viewMode) {
                 case BookshelfViewMode.list:
                   return ListView.builder(
-                    padding: const EdgeInsets.only(bottom: 100),
+                    padding: const EdgeInsets.only(bottom: 108),
                     itemCount: books.length,
                     itemBuilder: (_, i) => BookListTile(
                       book: books[i],
@@ -510,6 +667,7 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
                     skin: skin,
                     onOpenBook: openBook,
                     onLongPressBook: _showBookLongPressMenu,
+                    onEditCover: editBookCover,
                   );
 
                 case BookshelfViewMode.grid:
@@ -526,7 +684,7 @@ class _BookshelfHomeScreenState extends ConsumerState<BookshelfHomeScreen> {
                       }
 
                       return ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 108),
                         itemCount: rows.length,
                         itemBuilder: (_, rowIdx) {
                           final rowBooks = rows[rowIdx];
@@ -790,16 +948,16 @@ class _FilterPill extends StatelessWidget {
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
           color: bg,
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(16),
         ),
         child: Text(
           label,
           style: TextStyle(
             color: fg,
-            fontSize: 13.5,
+            fontSize: 12.8,
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
           ),
         ),
@@ -830,14 +988,14 @@ class _ViewModeIcon extends StatelessWidget {
       child: GestureDetector(
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
           decoration: BoxDecoration(
             color: selected ? WoodTokens.cardFor(skin) : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
           ),
           child: Icon(
             icon,
-            size: 18,
+            size: 17.5,
             color: selected
                 ? WoodTokens.accentTerracotta
                 : WoodTokens.subtleInkFor(skin),

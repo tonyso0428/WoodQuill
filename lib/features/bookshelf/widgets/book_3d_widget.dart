@@ -20,8 +20,8 @@ class Book3DWidget extends StatelessWidget {
     this.bookNumber,
     this.width = 176,
     this.height = 236,
-    this.rotationY = 0.24,
-    this.rotationX = -0.05,
+    this.rotationY = -0.76,
+    this.rotationX = 0.13,
     this.showContactShadow = true,
   });
 
@@ -33,12 +33,12 @@ class Book3DWidget extends StatelessWidget {
   final double rotationX;
   final bool showContactShadow;
 
-  /// Dynamically computes realistic book spine thickness from word count (22..38 dp).
+  /// Dynamically computes realistic book spine thickness from word count (26..38 dp).
   static double spineDepthForWordCount(int wordCount) {
-    if (wordCount <= 5000) return 24.0;
+    if (wordCount <= 5000) return 26.0;
     if (wordCount >= 250000) return 38.0;
     final ratio = (wordCount - 5000) / 245000.0;
-    return 24.0 + ratio * 14.0;
+    return 26.0 + ratio * 12.0;
   }
 
   static bool _containsCjk(String text) {
@@ -423,10 +423,13 @@ class Book3DWidget extends StatelessWidget {
                       displayChars.join('\n'),
                       textAlign: TextAlign.center,
                       style: TextStyle(
-                        color: spineTextColor.withValues(alpha: 0.92),
-                        fontSize: (depth * 0.44).clamp(10.0, 13.0),
+                        color: spineTextColor.withValues(alpha: 0.94),
+                        fontSize: (displayChars.length >= 8
+                                ? depth * 0.37
+                                : depth * 0.43)
+                            .clamp(9.2, 13.0),
                         fontWeight: FontWeight.w600,
-                        height: 1.15,
+                        height: 1.14,
                       ),
                     )
                   : RotatedBox(
@@ -436,7 +439,7 @@ class Book3DWidget extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: spineTextColor.withValues(alpha: 0.92),
+                          color: spineTextColor.withValues(alpha: 0.94),
                           fontSize: (depth * 0.42).clamp(9.5, 12.5),
                           fontWeight: FontWeight.w600,
                           letterSpacing: 1.0,

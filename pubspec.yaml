@@ -1,7 +1,7 @@
 name: woodquill
 description: "WoodQuill (木简) — Modern minimalist cozy novel writing studio with warm wood & paper aesthetics, PPT-style cover canvas, story bible, and offline DOCX/PDF/TXT export."
 publish_to: 'none'
-version: 1.4.0+5
+version: 1.5.0+6
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -21,6 +21,7 @@ dependencies:
   pdf: ^3.14.0
   xml: ^7.0.1
   archive: ^4.8.0
+  crypto: ^3.0.6
   image_picker: ^1.1.2
   file_picker: ^13.0.0
   shared_preferences: ^2.3.5

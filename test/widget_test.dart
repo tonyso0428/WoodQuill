@@ -22,6 +22,7 @@ import 'package:woodquill/domain/models/paragraph_block.dart';
 import 'package:woodquill/domain/models/rich_text_models.dart';
 import 'package:woodquill/features/bookshelf/widgets/book_3d_widget.dart';
 import 'package:woodquill/services/app_preferences.dart';
+import 'package:woodquill/services/app_update_service.dart';
 
 void main() {
   group('CjkWordCounter', () {
@@ -888,6 +889,87 @@ void main() {
       );
       expect(mergedSplit.length, 3);
       expect(mergedSplit[2].title, '第三章 C');
+    });
+  });
+
+  group('v1.5 Features (Edge-Weighted Cover Color & In-App OTA Updater)', () {
+    test('DominantColorExtractor prioritizes black outer cover jacket over colorful center artwork', () {
+      // 20x20 cover: outer border is deep black (#101114), inner 12x12 is bright pastel cream (#F0DFC8)
+      const w = 20;
+      const h = 20;
+      final rgba = Uint8List(w * h * 4);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          final isCenter = x >= 4 && x < 16 && y >= 4 && y < 16;
+          final idx = (y * w + x) * 4;
+          rgba[idx] = isCenter ? 240 : 16;
+          rgba[idx + 1] = isCenter ? 223 : 17;
+          rgba[idx + 2] = isCenter ? 200 : 20;
+          rgba[idx + 3] = 255;
+        }
+      }
+      final dominant = DominantColorExtractor.extractDominantColorFromRgba(rgba, w, h);
+      expect(dominant, isNotNull);
+      // Must pick the dark jacket border so the 3D spine matches seamlessly
+      expect(dominant!.computeLuminance(), lessThan(0.08));
+    });
+
+    test('AppUpdateService compares semantic versions and split-per-abi build codes accurately', () {
+      expect(
+        AppUpdateService.isNewerVersion(
+          localVersionName: '1.4.0',
+          localVersionCode: 2005,
+          remoteVersionName: '1.5.0',
+          remoteBuildNumber: 6,
+        ),
+        isTrue,
+      );
+      expect(
+        AppUpdateService.isNewerVersion(
+          localVersionName: '1.5.0',
+          localVersionCode: 2006,
+          remoteVersionName: '1.5.0',
+          remoteBuildNumber: 6,
+        ),
+        isFalse,
+      );
+      expect(
+        AppUpdateService.isNewerVersion(
+          localVersionName: '1.5.0',
+          localVersionCode: 2006,
+          remoteVersionName: '1.5.0',
+          remoteBuildNumber: 7,
+        ),
+        isTrue,
+      );
+      expect(
+        AppUpdateService.isNewerVersion(
+          localVersionName: '1.6.0',
+          localVersionCode: 2008,
+          remoteVersionName: '1.5.0',
+          remoteBuildNumber: 6,
+        ),
+        isFalse,
+      );
+
+      final manifest = AppReleaseManifest.fromJson({
+        'versionName': '1.5.0',
+        'buildNumber': 6,
+        'releaseDate': '2026-12-28',
+        'changelog': ['测试更新条目'],
+        'apks': {
+          'arm64-v8a': {
+            'fileName': 'WoodQuill-v1.5.0-arm64-v8a.apk',
+            'sizeBytes': 55000000,
+            'sha256': 'abc123',
+            'urls': ['https://example.com/a.apk', 'https://mirror.example.com/a.apk'],
+          },
+        },
+      });
+      final asset = manifest.pickAssetForAbis(const ['arm64-v8a', 'armeabi-v7a']);
+      expect(asset, isNotNull);
+      expect(asset!.urls.length, 2);
+      expect(asset.sha256, 'abc123');
     });
   });
 }

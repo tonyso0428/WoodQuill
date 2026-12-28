@@ -85,9 +85,18 @@ class DominantColorExtractor {
       final qb = b >> 4;
       final key = (qr << 8) | (qg << 4) | qb;
 
-      // Gently boost left-edge pixels (near spine hinge) for seamless wraparound
+      // Weight outer cover border & left spine hinge much higher than central artwork
+      // so dark/framed illustrations (e.g. black jacket with pastel center character)
+      // seamlessly match the spine & back cover tone.
       final x = px % width;
-      final weight = x < (width * 0.22) ? 1.35 : 1.0;
+      final y = px ~/ width;
+      final isLeftSpineEdge = x < (width * 0.16);
+      final isOuterBorder = y < (height * 0.14) ||
+          y >= (height * 0.86) ||
+          x >= (width * 0.88);
+      final weight = isLeftSpineEdge
+          ? 3.6
+          : (isOuterBorder ? 2.4 : 0.65);
 
       bucketWeight[key] = (bucketWeight[key] ?? 0) + weight;
       bucketR[key] = (bucketR[key] ?? 0) + r * weight;

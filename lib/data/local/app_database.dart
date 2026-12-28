@@ -64,6 +64,17 @@ class AppDatabase {
     _db = null;
   }
 
+  /// Flushes SQLite WAL journal into the main database file before an in-app APK update.
+  Future<void> flushWalCheckpoint() async {
+    try {
+      if (_db != null && _db!.isOpen) {
+        await _db!.rawQuery('PRAGMA wal_checkpoint(FULL)');
+      }
+    } catch (_) {
+      // Non-fatal if database is not yet opened or not in WAL mode
+    }
+  }
+
   Future<void> _createSchema(Database db) async {
     await db.execute('''
       CREATE TABLE books (

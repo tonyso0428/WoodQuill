@@ -288,8 +288,8 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
 
   void _openLive3DPreview() {
     final previewBook = _buildPreviewBook();
-    double rotY = 0.52;
-    double rotX = -0.06;
+    double rotY = -0.78;
+    double rotX = 0.12;
 
     showModalBottomSheet<void>(
       context: context,
@@ -312,8 +312,8 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
                         final showingBack =
                             norm > math.pi / 2 && norm < 3 * math.pi / 2;
                         setSheetState(() {
-                          rotY = showingBack ? 0.52 : math.pi - 0.3;
-                          rotX = -0.06;
+                          rotY = showingBack ? -0.78 : -2.68;
+                          rotX = 0.10;
                         });
                       },
                       child: const Text('翻转封面/封底'),

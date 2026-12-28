@@ -4,7 +4,9 @@ import '../../core/theme/wood_tokens.dart';
 import '../../core/utils/cjk_word_counter.dart';
 import '../../domain/models/entities.dart';
 import '../../providers/app_providers.dart';
+import '../../services/app_update_service.dart';
 import '../../services/backup_service.dart';
+import 'app_update_dialog.dart';
 
 class SettingsBackupView extends ConsumerStatefulWidget {
   const SettingsBackupView({super.key});
@@ -435,14 +437,88 @@ class _SettingsBackupViewState extends ConsumerState<SettingsBackupView> {
               ),
               Divider(height: 1, color: border),
               ListTile(
-                title: const Text('版本'),
-                trailing: Text('1.4.0', style: theme.textTheme.bodySmall),
+                title: const Text('版本与更新'),
+                subtitle: _buildUpdateSubtitle(ref.watch(appUpdateProvider)),
+                trailing: _buildUpdateTrailing(
+                  ref.watch(appUpdateProvider),
+                  theme,
+                ),
+                onTap: _handleManualUpdateCheck,
               ),
             ],
           ),
         ),
       ],
     );
+  }
+
+  Widget? _buildUpdateSubtitle(AppUpdateState updateState) {
+    if (updateState.phase == UpdatePhase.downloading) {
+      return Text('正在下载更新 · ${(updateState.progress * 100).round()}%');
+    }
+    if (updateState.phase == UpdatePhase.readyToInstall) {
+      return const Text('新版本已下载，点击直接覆盖安装');
+    }
+    if (updateState.hasUpdateAvailable && updateState.manifest != null) {
+      return Text('发现新版本 v${updateState.manifest!.versionName}');
+    }
+    return null;
+  }
+
+  Widget _buildUpdateTrailing(AppUpdateState updateState, ThemeData theme) {
+    if (updateState.phase == UpdatePhase.checking) {
+      return const SizedBox(
+        width: 18,
+        height: 18,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (updateState.hasUpdateAvailable)
+          Container(
+            width: 8,
+            height: 8,
+            margin: const EdgeInsets.only(right: 8),
+            decoration: const BoxDecoration(
+              color: WoodTokens.accentTerracotta,
+              shape: BoxShape.circle,
+            ),
+          ),
+        Text(
+          'v${updateState.installedVersion.versionName}',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(width: 4),
+        const Icon(Icons.chevron_right_rounded, size: 18),
+      ],
+    );
+  }
+
+  Future<void> _handleManualUpdateCheck() async {
+    final current = ref.read(appUpdateProvider);
+    if (current.hasUpdateAvailable) {
+      await showAppUpdateDialog(context);
+      return;
+    }
+    final hasNew =
+        await ref.read(appUpdateProvider.notifier).checkForUpdates(silent: false);
+    if (!mounted) return;
+    final after = ref.read(appUpdateProvider);
+    if (hasNew) {
+      await showAppUpdateDialog(context);
+    } else if (after.phase == UpdatePhase.error) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(after.errorMessage ?? '检查更新失败')),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已是最新版本 v${after.installedVersion.versionName}'),
+        ),
+      );
+    }
   }
 }
 
