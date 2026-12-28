@@ -8,7 +8,7 @@ class AppDatabase {
 
   static final AppDatabase instance = AppDatabase._();
 
-  static const int schemaVersion = 3;
+  static const int schemaVersion = 4;
   static const String dbFileName = 'woodquill.db';
 
   Database? _db;
@@ -49,6 +49,9 @@ class AppDatabase {
         if (oldVersion < 3) {
           await _upgradeToV3(db);
         }
+        if (oldVersion < 4) {
+          await _upgradeToV4(db);
+        }
       },
     );
     return _db!;
@@ -75,6 +78,11 @@ class AppDatabase {
         full_cover_image_path TEXT,
         cover_layers_json TEXT NOT NULL DEFAULT '[]',
         cover_snapshot_path TEXT,
+        cover_dominant_color_hex TEXT,
+        spine_color_hex TEXT,
+        spine_image_path TEXT,
+        back_cover_color_hex TEXT,
+        back_cover_image_path TEXT,
         default_font_family TEXT NOT NULL DEFAULT 'sans',
         default_font_size REAL NOT NULL DEFAULT 16.5,
         total_word_count INTEGER NOT NULL DEFAULT 0,
@@ -263,5 +271,22 @@ class AppDatabase {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_codex_parent ON codex_entries(book_id, parent_id);',
     );
+  }
+
+  Future<void> _upgradeToV4(Database db) async {
+    final cols = await db.rawQuery('PRAGMA table_info(books)');
+    final colNames = cols.map((c) => c['name'] as String).toSet();
+    const newColumns = [
+      'cover_dominant_color_hex',
+      'spine_color_hex',
+      'spine_image_path',
+      'back_cover_color_hex',
+      'back_cover_image_path',
+    ];
+    for (final col in newColumns) {
+      if (!colNames.contains(col)) {
+        await db.execute('ALTER TABLE books ADD COLUMN $col TEXT');
+      }
+    }
   }
 }

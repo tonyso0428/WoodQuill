@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
 import '../../core/theme/paper_background.dart';
 import '../../core/theme/wood_tokens.dart';
 import '../../core/utils/cjk_word_counter.dart';
@@ -11,9 +12,11 @@ import '../../domain/models/entities.dart';
 import '../../providers/app_providers.dart';
 import '../studio/work_studio_screen.dart';
 
-/// Imports a long `.txt` or `.docx` file and automatically splits it into chapters.
-/// If [targetBook] is null, creates a new book on the bookshelf; otherwise appends
-/// the split chapters into [targetBook].
+/// Imports one or multiple `.txt` / `.docx` files:
+/// - Single long file: automatically splits into chapters (Smart Heading / Word Count / Custom Delimiter).
+/// - Multiple files (e.g. 10 chapter files of the same story): automatically sorts in natural
+///   Arabic + Chinese numeral order, maps each file to 第1章 / 第2章 / 第3章... OR merges & auto-splits,
+///   with drag-and-drop reorder, chapter rename, and preview before importing.
 class ImportSplitScreen extends ConsumerStatefulWidget {
   const ImportSplitScreen({
     super.key,
@@ -30,14 +33,17 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
   final TextEditingController _bookTitleCtrl = TextEditingController();
   final TextEditingController _delimiterCtrl = TextEditingController(text: '###');
   final TextEditingController _previewSearchCtrl = TextEditingController();
+  final Uuid _uuid = const Uuid();
 
-  String? _fileName;
-  String _rawText = '';
+  List<ImportedSourceFile> _sourceFiles = [];
+  MultiFileImportMode _multiMode = MultiFileImportMode.oneFilePerChapter;
+  bool _autoNumberChapters = true;
+
   SplitMode _mode = SplitMode.smartHeading;
   int _wordsPerChapter = 3000;
   bool _includeLooseNumbers = false;
   Color _coverColor = WoodTokens.coverSwatches.first;
-  List<SplitChapterDraft> _drafts = const [];
+  List<SplitChapterDraft> _drafts = [];
   bool _loadingFile = false;
   bool _importing = false;
   String _previewQuery = '';
@@ -58,11 +64,11 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
     super.dispose();
   }
 
-  Future<void> _pickFile() async {
+  Future<void> _pickFiles({bool append = false}) async {
     setState(() => _loadingFile = true);
     try {
       final files = await FilePicker.pickFiles(
-        dialogTitle: '选择小说文档',
+        dialogTitle: append ? '继续添加章节文档' : '选择一个或多个小说文档',
         type: FileType.custom,
         allowedExtensions: ['txt', 'docx'],
       );
@@ -71,31 +77,62 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
         return;
       }
 
-      final picked = files.first;
-      final bytes = await picked.readAsBytes();
-      final extracted =
-          ChapterSplitterService.extractPlainTextFromFileBytes(bytes, picked.name);
+      final loaded = <ImportedSourceFile>[];
+      var skippedCount = 0;
+      for (final picked in files) {
+        try {
+          final bytes = await picked.readAsBytes();
+          final extracted = ChapterSplitterService.extractPlainTextFromFileBytes(
+            bytes,
+            picked.name,
+          ).trim();
+          if (extracted.isEmpty) {
+            skippedCount++;
+            continue;
+          }
+          loaded.add(
+            ImportedSourceFile(
+              id: _uuid.v4(),
+              fileName: picked.name,
+              baseName: p.basenameWithoutExtension(picked.name),
+              content: extracted,
+              wordCount: CjkWordCounter.count(extracted),
+            ),
+          );
+        } catch (_) {
+          skippedCount++;
+        }
+      }
 
-      if (extracted.trim().isEmpty) {
+      if (loaded.isEmpty) {
         if (mounted) {
           setState(() => _loadingFile = false);
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('文件内容为空')),
+            const SnackBar(content: Text('所选文件内容为空或无法读取')),
           );
         }
         return;
       }
 
-      final baseName = p.basenameWithoutExtension(picked.name);
+      final combined = append ? [..._sourceFiles, ...loaded] : loaded;
+      final sorted = ChapterSplitterService.sortFilesNaturally(combined);
+
       setState(() {
-        _fileName = picked.name;
-        _rawText = extracted;
+        _sourceFiles = sorted;
         if (widget.targetBook == null && _bookTitleCtrl.text.trim().isEmpty) {
-          _bookTitleCtrl.text = baseName;
+          _bookTitleCtrl.text = sorted.length == 1
+              ? sorted.first.baseName
+              : _inferBookTitleFromMultiple(sorted);
         }
         _loadingFile = false;
       });
-      _recomputeSplit();
+      _recomputeDrafts();
+
+      if (mounted && skippedCount > 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已加载 ${loaded.length} 个文件，跳过 $skippedCount 个空白文件')),
+        );
+      }
     } catch (e) {
       if (mounted) {
         setState(() => _loadingFile = false);
@@ -106,16 +143,76 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
     }
   }
 
-  void _recomputeSplit() {
-    if (_rawText.isEmpty) return;
-    final list = ChapterSplitterService.split(
-      _rawText,
-      mode: _mode,
+  /// Attempts to derive a clean story title if multiple files share a common prefix,
+  /// otherwise falls back cleanly to the first file's name.
+  String _inferBookTitleFromMultiple(List<ImportedSourceFile> files) {
+    if (files.isEmpty) return '新作品';
+    final first = files.first.baseName;
+    if (files.length == 1) return first;
+    var prefix = first;
+    for (final f in files.skip(1)) {
+      while (prefix.isNotEmpty && !f.baseName.startsWith(prefix)) {
+        prefix = prefix.substring(0, prefix.length - 1);
+      }
+    }
+    final cleaned = prefix
+        .replaceAll(RegExp(r'[\s_\-·—第0-9零一二三四五六七八九十]+$'), '')
+        .trim();
+    if (cleaned.length >= 2) return cleaned;
+    return first;
+  }
+
+  void _recomputeDrafts() {
+    if (_sourceFiles.isEmpty) {
+      setState(() => _drafts = []);
+      return;
+    }
+    final list = ChapterSplitterService.buildDraftsFromFiles(
+      _sourceFiles,
+      multiMode: _multiMode,
+      autoNumberChapters: _autoNumberChapters,
+      splitMode: _mode,
       wordsPerChapter: _wordsPerChapter,
       customDelimiter: _delimiterCtrl.text,
       includeLooseNumberHeadings: _includeLooseNumbers,
     );
-    setState(() => _drafts = list);
+    setState(() => _drafts = List<SplitChapterDraft>.from(list));
+  }
+
+  Future<void> _renameDraft(int index) async {
+    final current = _drafts[index];
+    final ctrl = TextEditingController(text: current.title);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改章节名'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '章节标题'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: WoodTokens.accentTerracotta,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final nextTitle = ctrl.text.trim();
+    ctrl.dispose();
+    if (ok == true && nextTitle.isNotEmpty) {
+      setState(() {
+        _drafts[index] = current.copyWith(title: nextTitle);
+      });
+    }
   }
 
   Future<void> _confirmImport() async {
@@ -129,8 +226,11 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
           .toList();
 
       if (widget.targetBook == null) {
+        final fallbackTitle = _sourceFiles.isNotEmpty
+            ? _sourceFiles.first.baseName
+            : '未命名故事';
         final title = _bookTitleCtrl.text.trim().isEmpty
-            ? (_fileName != null ? p.basenameWithoutExtension(_fileName!) : '未命名故事')
+            ? fallbackTitle
             : _bookTitleCtrl.text.trim();
         final createdBook = await repo.createBookWithImportedChapters(
           title: title,
@@ -218,21 +318,29 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
     final cardBg = WoodTokens.cardFor(skin);
     final border = WoodTokens.dividerFor(skin);
     final totalWords = _drafts.fold<int>(0, (sum, d) => sum + d.wordCount);
+    final isMultiFile = _sourceFiles.length > 1;
+    final showSplitOptions =
+        !isMultiFile || _multiMode == MultiFileImportMode.mergeAndAutoSplit;
 
-    final filteredDrafts = _previewQuery.isEmpty
-        ? _drafts
-        : _drafts.where((d) {
-            final q = _previewQuery.toLowerCase();
-            return d.title.toLowerCase().contains(q) ||
-                d.content.toLowerCase().contains(q);
-          }).toList();
+    final filteredIndices = <int>[];
+    for (var i = 0; i < _drafts.length; i++) {
+      if (_previewQuery.isEmpty) {
+        filteredIndices.add(i);
+      } else {
+        final q = _previewQuery.toLowerCase();
+        if (_drafts[i].title.toLowerCase().contains(q) ||
+            _drafts[i].content.toLowerCase().contains(q)) {
+          filteredIndices.add(i);
+        }
+      }
+    }
 
     return PaperBackground(
       skin: skin,
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
-          title: Text(widget.targetBook == null ? '导入长文并分章' : '导入章节'),
+          title: Text(widget.targetBook == null ? '导入文档与分章' : '导入章节'),
           actions: [
             if (_drafts.isNotEmpty)
               Padding(
@@ -260,7 +368,7 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
               ),
           ],
         ),
-        body: _rawText.isEmpty
+        body: _sourceFiles.isEmpty
             ? Center(
                 child: Padding(
                   padding: const EdgeInsets.all(28),
@@ -281,11 +389,15 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                         ),
                       ),
                       const SizedBox(height: 16),
-                      Text('选择 .txt 或 .docx 文件', style: theme.textTheme.titleLarge),
+                      Text(
+                        '选择单个或多个 .txt / .docx',
+                        style: theme.textTheme.titleLarge,
+                      ),
                       const SizedBox(height: 8),
                       Text(
-                        '自动识别章节标题或按字数切分',
+                        '支持多文件批量归章排序，或单长文自动分章',
                         style: theme.textTheme.bodySmall,
+                        textAlign: TextAlign.center,
                       ),
                       const SizedBox(height: 22),
                       FilledButton.icon(
@@ -300,7 +412,7 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                             borderRadius: BorderRadius.circular(16),
                           ),
                         ),
-                        onPressed: _loadingFile ? null : _pickFile,
+                        onPressed: _loadingFile ? null : () => _pickFiles(),
                         icon: _loadingFile
                             ? const SizedBox(
                                 width: 16,
@@ -311,7 +423,7 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                                 ),
                               )
                             : const Icon(Icons.upload_file_rounded, size: 20),
-                        label: Text(_loadingFile ? '读取中…' : '选择文件'),
+                        label: Text(_loadingFile ? '读取中…' : '选择文件（可多选）'),
                       ),
                     ],
                   ),
@@ -335,15 +447,24 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                           children: [
                             Expanded(
                               child: Text(
-                                _fileName ?? '',
+                                isMultiFile
+                                    ? '已选 ${_sourceFiles.length} 个文件'
+                                    : _sourceFiles.first.fileName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.titleMedium,
                               ),
                             ),
                             TextButton(
-                              onPressed: _pickFile,
-                              child: const Text('换文件'),
+                              onPressed: _loadingFile
+                                  ? null
+                                  : () => _pickFiles(append: true),
+                              child: const Text('+ 添加'),
+                            ),
+                            TextButton(
+                              onPressed:
+                                  _loadingFile ? null : () => _pickFiles(),
+                              child: const Text('重选'),
                             ),
                           ],
                         ),
@@ -362,7 +483,8 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                             child: ListView.separated(
                               scrollDirection: Axis.horizontal,
                               itemCount: WoodTokens.coverSwatches.length,
-                              separatorBuilder: (_, __) => const SizedBox(width: 8),
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(width: 8),
                               itemBuilder: (_, i) {
                                 final c = WoodTokens.coverSwatches[i];
                                 final sel = ColorUtils.toHex(c) ==
@@ -388,71 +510,109 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                             ),
                           ),
                         ],
-                        const SizedBox(height: 12),
-                        // Split mode selector pills
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: SplitMode.values.map((m) {
-                            return ChoiceChip(
-                              label: Text(m.label),
-                              selected: _mode == m,
-                              selectedColor: WoodTokens.accentTerracottaSoft,
-                              onSelected: (_) {
-                                setState(() => _mode = m);
-                                _recomputeSplit();
-                              },
-                            );
-                          }).toList(),
-                        ),
-                        if (_mode == SplitMode.smartHeading)
-                          CheckboxListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            activeColor: WoodTokens.accentTerracotta,
-                            value: _includeLooseNumbers,
-                            title: Text(
-                              '同时识别数字序号行（如 01、一、）',
-                              style: theme.textTheme.bodySmall,
-                            ),
-                            onChanged: (v) {
-                              setState(() => _includeLooseNumbers = v ?? false);
-                              _recomputeSplit();
-                            },
+                        if (isMultiFile) ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: MultiFileImportMode.values.map((m) {
+                              return ChoiceChip(
+                                label: Text(m.label),
+                                selected: _multiMode == m,
+                                selectedColor: WoodTokens.accentTerracottaSoft,
+                                onSelected: (_) {
+                                  setState(() => _multiMode = m);
+                                  _recomputeDrafts();
+                                },
+                              );
+                            }).toList(),
                           ),
-                        if (_mode == SplitMode.fixedWordCount)
-                          Row(
-                            children: [
-                              Text(
-                                '每章约 $_wordsPerChapter 字',
+                          if (_multiMode ==
+                              MultiFileImportMode.oneFilePerChapter)
+                            CheckboxListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              activeColor: WoodTokens.accentTerracotta,
+                              value: _autoNumberChapters,
+                              title: Text(
+                                '自动补齐「第1章 / 第2章…」序号',
                                 style: theme.textTheme.bodySmall,
                               ),
-                              Expanded(
-                                child: Slider(
-                                  value: _wordsPerChapter.toDouble(),
-                                  min: 1000,
-                                  max: 10000,
-                                  divisions: 18,
-                                  activeColor: WoodTokens.accentTerracotta,
-                                  onChanged: (v) {
-                                    setState(() => _wordsPerChapter = v.round());
-                                    _recomputeSplit();
-                                  },
-                                ),
-                              ),
-                            ],
-                          ),
-                        if (_mode == SplitMode.customDelimiter) ...[
-                          const SizedBox(height: 8),
-                          TextField(
-                            controller: _delimiterCtrl,
-                            onChanged: (_) => _recomputeSplit(),
-                            decoration: const InputDecoration(
-                              labelText: '分隔符',
-                              hintText: '例如 ### 或 ***',
-                              isDense: true,
+                              onChanged: (v) {
+                                setState(
+                                    () => _autoNumberChapters = v ?? true);
+                                _recomputeDrafts();
+                              },
                             ),
+                        ],
+                        if (showSplitOptions) ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: SplitMode.values.map((m) {
+                              return ChoiceChip(
+                                label: Text(m.label),
+                                selected: _mode == m,
+                                selectedColor: WoodTokens.accentTerracottaSoft,
+                                onSelected: (_) {
+                                  setState(() => _mode = m);
+                                  _recomputeDrafts();
+                                },
+                              );
+                            }).toList(),
                           ),
+                          if (_mode == SplitMode.smartHeading)
+                            CheckboxListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              activeColor: WoodTokens.accentTerracotta,
+                              value: _includeLooseNumbers,
+                              title: Text(
+                                '同时识别数字序号行（如 01、一、）',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                              onChanged: (v) {
+                                setState(
+                                    () => _includeLooseNumbers = v ?? false);
+                                _recomputeDrafts();
+                              },
+                            ),
+                          if (_mode == SplitMode.fixedWordCount)
+                            Row(
+                              children: [
+                                Text(
+                                  '每章约 $_wordsPerChapter 字',
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                                Expanded(
+                                  child: Slider(
+                                    value: _wordsPerChapter.toDouble(),
+                                    min: 1000,
+                                    max: 10000,
+                                    divisions: 18,
+                                    activeColor: WoodTokens.accentTerracotta,
+                                    onChanged: (v) {
+                                      setState(
+                                          () => _wordsPerChapter = v.round());
+                                      _recomputeDrafts();
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          if (_mode == SplitMode.customDelimiter) ...[
+                            const SizedBox(height: 8),
+                            TextField(
+                              controller: _delimiterCtrl,
+                              onChanged: (_) => _recomputeDrafts(),
+                              decoration: const InputDecoration(
+                                labelText: '分隔符',
+                                hintText: '例如 ### 或 ***',
+                                isDense: true,
+                              ),
+                            ),
+                          ],
                         ],
                       ],
                     ),
@@ -464,12 +624,12 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                     child: Row(
                       children: [
                         Text(
-                          '共切分 ${_drafts.length} 章 · ${CjkWordCounter.formatCompact(totalWords)}',
+                          '共 ${_drafts.length} 章 · ${CjkWordCounter.formatCompact(totalWords)}',
                           style: theme.textTheme.bodySmall,
                         ),
                         const Spacer(),
                         SizedBox(
-                          width: 150,
+                          width: 145,
                           height: 34,
                           child: TextField(
                             controller: _previewSearchCtrl,
@@ -491,63 +651,148 @@ class _ImportSplitScreenState extends ConsumerState<ImportSplitScreen> {
                     ),
                   ),
 
-                  // Preview list of split chapters
+                  // Preview list of chapters (drag-to-reorder enabled when not filtered)
                   Expanded(
-                    child: ListView.separated(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
-                      itemCount: filteredDrafts.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 8),
-                      itemBuilder: (_, i) {
-                        final draft = filteredDrafts[i];
-                        final snippet = draft.content.replaceAll('\n', ' ').trim();
-                        return InkWell(
-                          borderRadius: BorderRadius.circular(14),
-                          onTap: () => _showChapterPreview(draft),
-                          child: Container(
-                            padding: const EdgeInsets.all(13),
-                            decoration: BoxDecoration(
-                              color: cardBg,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: border),
+                    child: _previewQuery.isEmpty
+                        ? ReorderableListView.builder(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
+                            itemCount: _drafts.length,
+                            onReorder: (oldIndex, newIndex) {
+                              if (newIndex > oldIndex) newIndex--;
+                              setState(() {
+                                final item = _drafts.removeAt(oldIndex);
+                                _drafts.insert(newIndex, item);
+                                if (isMultiFile &&
+                                    _multiMode ==
+                                        MultiFileImportMode.oneFilePerChapter &&
+                                    oldIndex < _sourceFiles.length &&
+                                    newIndex <= _sourceFiles.length) {
+                                  final f = _sourceFiles.removeAt(oldIndex);
+                                  _sourceFiles.insert(newIndex, f);
+                                }
+                              });
+                            },
+                            itemBuilder: (_, i) => _buildDraftCard(
+                              index: i,
+                              draft: _drafts[i],
+                              cardBg: cardBg,
+                              border: border,
+                              theme: theme,
+                              showDragHandle: true,
                             ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        draft.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.titleMedium,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      '${draft.wordCount} 字',
-                                      style: theme.textTheme.bodySmall,
-                                    ),
-                                  ],
-                                ),
-                                if (snippet.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    snippet,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodySmall,
-                                  ),
-                                ],
-                              ],
-                            ),
+                          )
+                        : ListView.builder(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
+                            itemCount: filteredIndices.length,
+                            itemBuilder: (_, idx) {
+                              final realIndex = filteredIndices[idx];
+                              return _buildDraftCard(
+                                index: realIndex,
+                                draft: _drafts[realIndex],
+                                cardBg: cardBg,
+                                border: border,
+                                theme: theme,
+                                showDragHandle: false,
+                              );
+                            },
                           ),
-                        );
-                      },
-                    ),
                   ),
                 ],
               ),
+      ),
+    );
+  }
+
+  Widget _buildDraftCard({
+    required int index,
+    required SplitChapterDraft draft,
+    required Color cardBg,
+    required Color border,
+    required ThemeData theme,
+    required bool showDragHandle,
+  }) {
+    final snippet = draft.content.replaceAll('\n', ' ').trim();
+    return Container(
+      key: ValueKey('draft_${index}_${draft.title}_${draft.wordCount}'),
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: border),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => _showChapterPreview(draft),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+          child: Row(
+            children: [
+              if (showDragHandle)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Icon(
+                    Icons.drag_indicator_rounded,
+                    size: 18,
+                    color: theme.hintColor,
+                  ),
+                ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            draft.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '${draft.wordCount} 字',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                    if (snippet.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        snippet,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: '重命名',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.edit_outlined, size: 17),
+                onPressed: () => _renameDraft(index),
+              ),
+              IconButton(
+                tooltip: '移除',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close_rounded, size: 17),
+                onPressed: () {
+                  setState(() {
+                    _drafts.removeAt(index);
+                    if (_sourceFiles.length > 1 &&
+                        _multiMode == MultiFileImportMode.oneFilePerChapter &&
+                        index < _sourceFiles.length) {
+                      _sourceFiles.removeAt(index);
+                    }
+                  });
+                },
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

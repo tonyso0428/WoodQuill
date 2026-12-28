@@ -189,6 +189,11 @@ class Book {
     this.fullCoverImagePath,
     this.coverLayers = const [],
     this.coverSnapshotPath,
+    this.coverDominantColorHex,
+    this.spineColorHex,
+    this.spineImagePath,
+    this.backCoverColorHex,
+    this.backCoverImagePath,
     this.defaultFontFamily = 'sans',
     this.defaultFontSize = 16.5,
     this.totalWordCount = 0,
@@ -209,6 +214,11 @@ class Book {
   final String? fullCoverImagePath;
   final List<CoverLayer> coverLayers;
   final String? coverSnapshotPath;
+  final String? coverDominantColorHex;
+  final String? spineColorHex;
+  final String? spineImagePath;
+  final String? backCoverColorHex;
+  final String? backCoverImagePath;
   final String defaultFontFamily;
   final double defaultFontSize;
   final int totalWordCount;
@@ -216,6 +226,16 @@ class Book {
   final bool isArchived;
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// Effective base hex color for the 3D book spine:
+  /// user custom spine color -> auto-extracted cover dominant color -> cover solid color.
+  String get effectiveSpineColorHex =>
+      spineColorHex ?? coverDominantColorHex ?? coverColorHex;
+
+  /// Effective base hex color for the 3D back cover:
+  /// user custom back cover color -> auto-extracted cover dominant color -> cover solid color.
+  String get effectiveBackCoverColorHex =>
+      backCoverColorHex ?? coverDominantColorHex ?? coverColorHex;
 
   Book copyWith({
     String? title,
@@ -230,6 +250,16 @@ class Book {
     List<CoverLayer>? coverLayers,
     String? coverSnapshotPath,
     bool clearCoverSnapshot = false,
+    String? coverDominantColorHex,
+    bool clearCoverDominantColor = false,
+    String? spineColorHex,
+    bool clearSpineColor = false,
+    String? spineImagePath,
+    bool clearSpineImage = false,
+    String? backCoverColorHex,
+    bool clearBackCoverColor = false,
+    String? backCoverImagePath,
+    bool clearBackCoverImage = false,
     String? defaultFontFamily,
     double? defaultFontSize,
     int? totalWordCount,
@@ -253,6 +283,19 @@ class Book {
       coverSnapshotPath: clearCoverSnapshot
           ? null
           : (coverSnapshotPath ?? this.coverSnapshotPath),
+      coverDominantColorHex: clearCoverDominantColor
+          ? null
+          : (coverDominantColorHex ?? this.coverDominantColorHex),
+      spineColorHex:
+          clearSpineColor ? null : (spineColorHex ?? this.spineColorHex),
+      spineImagePath:
+          clearSpineImage ? null : (spineImagePath ?? this.spineImagePath),
+      backCoverColorHex: clearBackCoverColor
+          ? null
+          : (backCoverColorHex ?? this.backCoverColorHex),
+      backCoverImagePath: clearBackCoverImage
+          ? null
+          : (backCoverImagePath ?? this.backCoverImagePath),
       defaultFontFamily: defaultFontFamily ?? this.defaultFontFamily,
       defaultFontSize: defaultFontSize ?? this.defaultFontSize,
       totalWordCount: totalWordCount ?? this.totalWordCount,
@@ -275,6 +318,11 @@ class Book {
         'full_cover_image_path': fullCoverImagePath,
         'cover_layers_json': CoverLayer.encodeList(coverLayers),
         'cover_snapshot_path': coverSnapshotPath,
+        'cover_dominant_color_hex': coverDominantColorHex,
+        'spine_color_hex': spineColorHex,
+        'spine_image_path': spineImagePath,
+        'back_cover_color_hex': backCoverColorHex,
+        'back_cover_image_path': backCoverImagePath,
         'default_font_family': defaultFontFamily,
         'default_font_size': defaultFontSize,
         'total_word_count': totalWordCount,
@@ -296,6 +344,11 @@ class Book {
         fullCoverImagePath: map['full_cover_image_path'] as String?,
         coverLayers: CoverLayer.decodeList(map['cover_layers_json'] as String?),
         coverSnapshotPath: map['cover_snapshot_path'] as String?,
+        coverDominantColorHex: map['cover_dominant_color_hex'] as String?,
+        spineColorHex: map['spine_color_hex'] as String?,
+        spineImagePath: map['spine_image_path'] as String?,
+        backCoverColorHex: map['back_cover_color_hex'] as String?,
+        backCoverImagePath: map['back_cover_image_path'] as String?,
         defaultFontFamily: map['default_font_family'] as String? ?? 'sans',
         defaultFontSize: (map['default_font_size'] as num?)?.toDouble() ?? 16.5,
         totalWordCount: (map['total_word_count'] as num?)?.toInt() ?? 0,

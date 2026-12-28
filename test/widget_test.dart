@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_common_ffi.dart';
 import 'package:woodquill/core/theme/wood_tokens.dart';
 import 'package:woodquill/core/utils/cjk_word_counter.dart';
+import 'package:woodquill/core/utils/color_utils.dart';
+import 'package:woodquill/core/utils/dominant_color_extractor.dart';
 import 'package:woodquill/data/local/app_database.dart';
 import 'package:woodquill/data/repositories/woodquill_repository.dart';
 import 'package:woodquill/domain/diff/text_diff_engine.dart';
@@ -562,7 +564,7 @@ void main() {
       final thick = Book3DWidget.spineDepthForWordCount(150000);
       expect(thin, lessThan(mid));
       expect(mid, lessThan(thick));
-      expect(thick, lessThanOrEqualTo(36.0));
+      expect(thick, lessThanOrEqualTo(40.0));
     });
 
     test('mergeChapters losslessly merges rich text, trashes sources, and updates book word count', () async {
@@ -712,6 +714,180 @@ void main() {
 
       await AppDatabase.instance.close();
       await tempDir.delete(recursive: true);
+    });
+  });
+
+  group('v1.4 Features (Dominant Color Spine/Back, Multi-File Batch Import & Natural Sort)', () {
+    test('DominantColorExtractor detects dark/black cover tone and Book cascades spine/back colors properly', () {
+      // Simulate a 10x10 mostly-black cover image with a small bright accent
+      final rgba = Uint8List(10 * 10 * 4);
+      for (var i = 0; i < 100; i++) {
+        final isAccent = i >= 90;
+        rgba[i * 4] = isAccent ? 220 : 18;
+        rgba[i * 4 + 1] = isAccent ? 180 : 20;
+        rgba[i * 4 + 2] = isAccent ? 160 : 24;
+        rgba[i * 4 + 3] = 255;
+      }
+      final dominant = DominantColorExtractor.extractDominantColorFromRgba(rgba, 10, 10);
+      expect(dominant, isNotNull);
+      final hex = ColorUtils.toHex(dominant!);
+      expect(dominant.computeLuminance(), lessThan(0.1));
+
+      final now = DateTime(2026, 12, 28);
+      final autoBook = Book(
+        id: 'b_dom',
+        title: '暗夜行者',
+        coverColorHex: '#94A8BA',
+        coverDominantColorHex: hex,
+        createdAt: now,
+        updatedAt: now,
+      );
+      // Spine & back follow cover dominant dark color automatically
+      expect(autoBook.effectiveSpineColorHex, hex);
+      expect(autoBook.effectiveBackCoverColorHex, hex);
+
+      // Explicit custom spine/back override takes precedence
+      final customBook = autoBook.copyWith(
+        spineColorHex: '#C96F53',
+        backCoverColorHex: '#2F2A26',
+      );
+      expect(customBook.effectiveSpineColorHex, '#C96F53');
+      expect(customBook.effectiveBackCoverColorHex, '#2F2A26');
+    });
+
+    test('SQLite v4 persists dominant, spine, and back cover customization fields', () async {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final tempDir = await Directory.systemTemp.createTemp('woodquill_v4_test_');
+      await AppDatabase.instance.configureForTest('${tempDir.path}/v4.db');
+      final repo = WoodQuillRepository(database: AppDatabase.instance);
+
+      final book = await repo.createBook(title: '黑夜咖啡馆');
+      await repo.updateBook(
+        book.copyWith(
+          coverDominantColorHex: '#15171A',
+          spineColorHex: '#222222',
+          spineImagePath: '/tmp/spine.png',
+          backCoverColorHex: '#1B1D20',
+          backCoverImagePath: '/tmp/back.png',
+        ),
+      );
+
+      final loaded = await repo.getBookById(book.id);
+      expect(loaded!.coverDominantColorHex, '#15171A');
+      expect(loaded.spineColorHex, '#222222');
+      expect(loaded.spineImagePath, '/tmp/spine.png');
+      expect(loaded.backCoverColorHex, '#1B1D20');
+      expect(loaded.backCoverImagePath, '/tmp/back.png');
+
+      await AppDatabase.instance.close();
+      await tempDir.delete(recursive: true);
+    });
+
+    test('ChapterSplitterService naturally sorts Chinese/Arabic multi-file uploads and builds chapters', () {
+      final rawFiles = [
+        const ImportedSourceFile(
+          id: '1',
+          fileName: '第十章 终局.txt',
+          baseName: '第十章 终局',
+          content: '第十章正文内容。',
+          wordCount: 8,
+        ),
+        const ImportedSourceFile(
+          id: '2',
+          fileName: '第二章 邮局.txt',
+          baseName: '第二章 邮局',
+          content: '第二章正文内容。',
+          wordCount: 8,
+        ),
+        const ImportedSourceFile(
+          id: '3',
+          fileName: '序章.txt',
+          baseName: '序章',
+          content: '故事的序幕。',
+          wordCount: 6,
+        ),
+        const ImportedSourceFile(
+          id: '4',
+          fileName: '第一章 雨夜.txt',
+          baseName: '第一章 雨夜',
+          content: '第一章正文内容。',
+          wordCount: 8,
+        ),
+        const ImportedSourceFile(
+          id: '5',
+          fileName: '尾声.txt',
+          baseName: '尾声',
+          content: '故事的尾声。',
+          wordCount: 6,
+        ),
+      ];
+
+      final sorted = ChapterSplitterService.sortFilesNaturally(rawFiles);
+      expect(
+        sorted.map((f) => f.baseName).toList(),
+        ['序章', '第一章 雨夜', '第二章 邮局', '第十章 终局', '尾声'],
+      );
+
+      // Arabic numeric multi-file sort (2.txt before 10.txt) + auto numbering
+      final numericFiles = [
+        const ImportedSourceFile(
+          id: 'a',
+          fileName: '10_清晨.txt',
+          baseName: '10_清晨',
+          content: '第十节内容。',
+          wordCount: 6,
+        ),
+        const ImportedSourceFile(
+          id: 'b',
+          fileName: '2_午后.txt',
+          baseName: '2_午后',
+          content: '第二节内容。',
+          wordCount: 6,
+        ),
+        const ImportedSourceFile(
+          id: 'c',
+          fileName: '1_初见.txt',
+          baseName: '1_初见',
+          content: '第一节内容。',
+          wordCount: 6,
+        ),
+      ];
+      final sortedNumeric = ChapterSplitterService.sortFilesNaturally(numericFiles);
+      expect(sortedNumeric.map((f) => f.baseName).toList(), ['1_初见', '2_午后', '10_清晨']);
+
+      final onePerFile = ChapterSplitterService.buildDraftsFromFiles(
+        sortedNumeric,
+        multiMode: MultiFileImportMode.oneFilePerChapter,
+        autoNumberChapters: true,
+      );
+      expect(onePerFile.length, 3);
+      expect(onePerFile[0].title, '第1章 1_初见');
+      expect(onePerFile[1].title, '第2章 2_午后');
+      expect(onePerFile[2].title, '第3章 10_清晨');
+
+      // Merge-and-auto-split mode splits multi-chapter content across multiple files
+      final mergedSplit = ChapterSplitterService.buildDraftsFromFiles(
+        [
+          const ImportedSourceFile(
+            id: 'm1',
+            fileName: 'part1.txt',
+            baseName: 'part1',
+            content: '第一章 A\n正文A\n\n第二章 B\n正文B',
+            wordCount: 16,
+          ),
+          const ImportedSourceFile(
+            id: 'm2',
+            fileName: 'part2.txt',
+            baseName: 'part2',
+            content: '第三章 C\n正文C',
+            wordCount: 8,
+          ),
+        ],
+        multiMode: MultiFileImportMode.mergeAndAutoSplit,
+      );
+      expect(mergedSplit.length, 3);
+      expect(mergedSplit[2].title, '第三章 C');
     });
   });
 }

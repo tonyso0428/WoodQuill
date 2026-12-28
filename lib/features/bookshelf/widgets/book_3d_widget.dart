@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../../core/utils/cjk_word_counter.dart';
@@ -8,14 +9,15 @@ import '../../cover/book_cover_view.dart';
 /// Pure Flutter hardware-accelerated 3D physical modern hardcover/paperback book.
 /// Renders 5 true 3D faces with mathematically exact back-face culling and Painter's Z-sorting:
 /// - Front Cover (preserving user's solid / uploaded / PPT freeform cover)
-/// - Left 3D Spine (auto-darkened tone, vertical title, thickness scaled by word count)
+/// - Left 3D Spine (custom image, custom color, or auto-matched cover dominant color + upright vertical CJK title)
 /// - Right Layered Cream Paper Pages
 /// - Top Layered Cream Paper Pages
-/// - Matte Back Cover (with centered synopsis & word count)
+/// - Matte Back Cover (custom image, custom color, or auto-matched cover dominant color + synopsis)
 class Book3DWidget extends StatelessWidget {
   const Book3DWidget({
     super.key,
     required this.book,
+    this.bookNumber,
     this.width = 176,
     this.height = 236,
     this.rotationY = 0.24,
@@ -24,18 +26,23 @@ class Book3DWidget extends StatelessWidget {
   });
 
   final Book book;
+  final int? bookNumber;
   final double width;
   final double height;
   final double rotationY;
   final double rotationX;
   final bool showContactShadow;
 
-  /// Dynamically computes realistic book spine thickness from word count (18..34 dp).
+  /// Dynamically computes realistic book spine thickness from word count (22..38 dp).
   static double spineDepthForWordCount(int wordCount) {
-    if (wordCount <= 5000) return 18.0;
-    if (wordCount >= 250000) return 34.0;
+    if (wordCount <= 5000) return 24.0;
+    if (wordCount >= 250000) return 38.0;
     final ratio = (wordCount - 5000) / 245000.0;
-    return 18.0 + ratio * 16.0;
+    return 24.0 + ratio * 14.0;
+  }
+
+  static bool _containsCjk(String text) {
+    return RegExp(r'[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]').hasMatch(text);
   }
 
   @override
@@ -45,11 +52,25 @@ class Book3DWidget extends StatelessWidget {
     final hh = height / 2;
     final hd = depth / 2;
 
-    final coverColor = ColorUtils.fromHex(book.coverColorHex);
-    final spineColor = Color.lerp(coverColor, Colors.black, 0.14)!;
-    final backColor = Color.lerp(coverColor, Colors.black, 0.04)!;
+    final spineBase = ColorUtils.fromHex(book.effectiveSpineColorHex);
+    // Slightly deepen auto-derived spine only when user hasn't explicitly picked a custom spine color
+    final spineColor = book.spineColorHex != null
+        ? spineBase
+        : Color.lerp(spineBase, Colors.black, 0.08)!;
+    final backBase = ColorUtils.fromHex(book.effectiveBackCoverColorHex);
+    final backColor = book.backCoverColorHex != null
+        ? backBase
+        : Color.lerp(backBase, Colors.black, 0.03)!;
+
     final spineTextColor = ColorUtils.autoReadableTextColor(spineColor);
     final backTextColor = ColorUtils.autoReadableTextColor(backColor);
+
+    final hasCustomSpineImage = book.spineImagePath != null &&
+        book.spineImagePath!.isNotEmpty &&
+        File(book.spineImagePath!).existsSync();
+    final hasCustomBackImage = book.backCoverImagePath != null &&
+        book.backCoverImagePath!.isNotEmpty &&
+        File(book.backCoverImagePath!).existsSync();
 
     // Precompute rotation trig for exact normal & center-Z evaluation
     final cy = math.cos(rotationY);
@@ -60,9 +81,7 @@ class Book3DWidget extends StatelessWidget {
     // Transforms a point/normal (x, y, z) by Rx(rotationX) * Ry(rotationY)
     // In Flutter screen space (x right, y down, z INTO screen), viewer is at -z.
     double transformedZ(double x, double y, double z) {
-      // First Ry(rotationY): x1 = x*cy + z*sy, y1 = y, z1 = -x*sy + z*cy
       final z1 = -x * sy + z * cy;
-      // Then Rx(rotationX): z2 = y1*sx + z1*cx
       return y * sx + z1 * cx;
     }
 
@@ -75,7 +94,6 @@ class Book3DWidget extends StatelessWidget {
       return m;
     }
 
-    // Helper to build a visible face descriptor with exact back-face culling (nz < 0)
     final faces = <({double centerZ, Widget widget})>[];
 
     void addFaceIfVisible({
@@ -94,7 +112,8 @@ class Book3DWidget extends StatelessWidget {
       if (rotNz >= -0.02) return; // Back-face culled
 
       // Subtle Lambert shading: faces angled away from viewer gently darken
-      final shadeAlpha = ((1.0 - (-rotNz).clamp(0.0, 1.0)) * 0.24).clamp(0.0, 0.24);
+      final shadeAlpha =
+          ((1.0 - (-rotNz).clamp(0.0, 1.0)) * 0.22).clamp(0.0, 0.22);
       final centerZ = transformedZ(cxPos, cyPos, czPos);
 
       faces.add((
@@ -139,7 +158,7 @@ class Book3DWidget extends StatelessWidget {
       localTransform: Matrix4.translationValues(0, 0, -hd),
       child: BookCoverView(
         book: book,
-        borderRadius: 6,
+        borderRadius: 5,
         elevation: 0,
       ),
     );
@@ -155,61 +174,69 @@ class Book3DWidget extends StatelessWidget {
       faceW: width,
       faceH: height,
       localTransform: Matrix4.translationValues(0, 0, hd)..rotateY(math.pi),
-      child: Container(
-        padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(
-          color: backColor,
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text(
-              book.title,
-              textAlign: TextAlign.center,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: backTextColor,
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
+      child: hasCustomBackImage
+          ? ClipRRect(
+              borderRadius: BorderRadius.circular(5),
+              child: Image.file(
+                File(book.backCoverImagePath!),
+                fit: BoxFit.cover,
+              ),
+            )
+          : Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: backColor,
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    book.title,
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: backTextColor,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  if (book.synopsis.trim().isNotEmpty)
+                    Text(
+                      book.synopsis.trim(),
+                      textAlign: TextAlign.center,
+                      maxLines: 6,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: backTextColor.withValues(alpha: 0.8),
+                        fontSize: 11.5,
+                        height: 1.55,
+                      ),
+                    )
+                  else
+                    Text(
+                      book.authorName.trim().isEmpty
+                          ? 'WoodQuill'
+                          : book.authorName.trim(),
+                      style: TextStyle(
+                        color: backTextColor.withValues(alpha: 0.65),
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  const Spacer(),
+                  Text(
+                    CjkWordCounter.formatCompact(book.totalWordCount),
+                    style: TextStyle(
+                      color: backTextColor.withValues(alpha: 0.68),
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 12),
-            if (book.synopsis.trim().isNotEmpty)
-              Text(
-                book.synopsis.trim(),
-                textAlign: TextAlign.center,
-                maxLines: 6,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: backTextColor.withValues(alpha: 0.8),
-                  fontSize: 11.5,
-                  height: 1.55,
-                ),
-              )
-            else
-              Text(
-                book.authorName.trim().isEmpty
-                    ? 'WoodQuill'
-                    : book.authorName.trim(),
-                style: TextStyle(
-                  color: backTextColor.withValues(alpha: 0.65),
-                  fontSize: 11.5,
-                ),
-              ),
-            const Spacer(),
-            Text(
-              CjkWordCounter.formatCompact(book.totalWordCount),
-              style: TextStyle(
-                color: backTextColor.withValues(alpha: 0.68),
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-      ),
     );
 
     // 3. Left Spine (x = -hw, normal = (-1, 0, 0))
@@ -223,39 +250,11 @@ class Book3DWidget extends StatelessWidget {
       faceW: depth,
       faceH: height,
       localTransform: Matrix4.translationValues(-hw, 0, 0)..rotateY(math.pi / 2),
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [
-              Color.lerp(spineColor, Colors.black, 0.12)!,
-              spineColor,
-              Color.lerp(spineColor, Colors.white, 0.08)!,
-              spineColor,
-            ],
-            stops: const [0.0, 0.25, 0.55, 1.0],
-          ),
-          borderRadius: const BorderRadius.horizontal(
-            left: Radius.circular(3),
-            right: Radius.circular(3),
-          ),
-        ),
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 2),
-        child: Center(
-          child: RotatedBox(
-            quarterTurns: 1,
-            child: Text(
-              book.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: spineTextColor.withValues(alpha: 0.9),
-                fontSize: (depth * 0.44).clamp(9.0, 12.5),
-                fontWeight: FontWeight.w600,
-                letterSpacing: 1.2,
-              ),
-            ),
-          ),
-        ),
+      child: _buildSpineFace(
+        depth: depth,
+        spineColor: spineColor,
+        spineTextColor: spineTextColor,
+        hasCustomSpineImage: hasCustomSpineImage,
       ),
     );
 
@@ -296,7 +295,7 @@ class Book3DWidget extends StatelessWidget {
     // Painter's Algorithm: draw farthest (largest centerZ) faces first, closest last
     faces.sort((a, b) => b.centerZ.compareTo(a.centerZ));
 
-    final shadowShiftX = math.sin(rotationY) * 14;
+    final shadowShiftX = math.sin(rotationY) * 12;
 
     return SizedBox(
       width: width + depth + 24,
@@ -311,14 +310,14 @@ class Book3DWidget extends StatelessWidget {
               child: Transform.translate(
                 offset: Offset(shadowShiftX, 0),
                 child: Container(
-                  width: width * 0.92,
-                  height: 18,
+                  width: width * 0.86,
+                  height: 16,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(40),
                     boxShadow: [
                       BoxShadow(
-                        color: const Color(0xFF4A3828).withValues(alpha: 0.28),
-                        blurRadius: 16,
+                        color: const Color(0xFF4A3828).withValues(alpha: 0.25),
+                        blurRadius: 15,
                         spreadRadius: 1,
                       ),
                     ],
@@ -327,6 +326,137 @@ class Book3DWidget extends StatelessWidget {
               ),
             ),
           ...faces.map((f) => f.widget),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSpineFace({
+    required double depth,
+    required Color spineColor,
+    required Color spineTextColor,
+    required bool hasCustomSpineImage,
+  }) {
+    if (hasCustomSpineImage) {
+      return ClipRRect(
+        borderRadius: const BorderRadius.horizontal(
+          left: Radius.circular(3),
+          right: Radius.circular(3),
+        ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Image.file(File(book.spineImagePath!), fit: BoxFit.cover),
+            // Gentle curved spine crease highlight
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    Colors.black.withValues(alpha: 0.16),
+                    Colors.transparent,
+                    Colors.white.withValues(alpha: 0.10),
+                    Colors.black.withValues(alpha: 0.12),
+                  ],
+                  stops: const [0.0, 0.24, 0.52, 1.0],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final borderLine = spineTextColor.withValues(alpha: 0.18);
+    final isCjk = _containsCjk(book.title);
+    final numLabel = bookNumber?.toString().padLeft(2, '0');
+
+    // Build authentic upright vertical CJK spine title (like modern light-novel bunko spines)
+    final chars = book.title.trim().runes.map(String.fromCharCode).toList();
+    final maxChars = (height / 20).floor().clamp(6, 11);
+    final displayChars = chars.length > maxChars
+        ? [...chars.take(maxChars - 1), '…']
+        : chars;
+
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [
+            Color.lerp(spineColor, Colors.black, 0.10)!,
+            spineColor,
+            Color.lerp(spineColor, Colors.white, 0.08)!,
+            spineColor,
+          ],
+          stops: const [0.0, 0.25, 0.55, 1.0],
+        ),
+        borderRadius: const BorderRadius.horizontal(
+          left: Radius.circular(3),
+          right: Radius.circular(3),
+        ),
+        border: Border.all(color: borderLine, width: 0.7),
+      ),
+      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+      child: Column(
+        children: [
+          if (numLabel != null) ...[
+            Text(
+              numLabel,
+              style: TextStyle(
+                color: spineTextColor.withValues(alpha: 0.78),
+                fontSize: (depth * 0.36).clamp(8.5, 11.0),
+                fontWeight: FontWeight.w700,
+                height: 1.0,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Container(
+              width: depth * 0.55,
+              height: 0.8,
+              color: borderLine,
+            ),
+            const SizedBox(height: 8),
+          ] else
+            const SizedBox(height: 6),
+          Expanded(
+            child: Center(
+              child: isCjk
+                  ? Text(
+                      displayChars.join('\n'),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: spineTextColor.withValues(alpha: 0.92),
+                        fontSize: (depth * 0.44).clamp(10.0, 13.0),
+                        fontWeight: FontWeight.w600,
+                        height: 1.15,
+                      ),
+                    )
+                  : RotatedBox(
+                      quarterTurns: 1,
+                      child: Text(
+                        book.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: spineTextColor.withValues(alpha: 0.92),
+                          fontSize: (depth * 0.42).clamp(9.5, 12.5),
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 1.0,
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Container(
+            width: 5,
+            height: 5,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: spineTextColor.withValues(alpha: 0.55),
+                width: 1.0,
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -343,14 +473,12 @@ class _PaperPagesEdgePainter extends CustomPainter {
     final bg = Paint()..color = const Color(0xFFF3EBDC);
     canvas.drawRect(Offset.zero & size, bg);
 
-    // Subtle recessed inner page shadow
     final borderShadow = Paint()
       ..color = const Color(0xFFCBBBA2).withValues(alpha: 0.55)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.4;
     canvas.drawRect(Offset.zero & size, borderShadow);
 
-    // Fine layered paper leaf lines
     final linePaint = Paint()
       ..color = const Color(0xFFB5A287).withValues(alpha: 0.35)
       ..strokeWidth = 0.65;

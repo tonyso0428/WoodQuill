@@ -13,6 +13,30 @@ enum SplitMode {
   final String label;
 }
 
+enum MultiFileImportMode {
+  oneFilePerChapter('每文件一章'),
+  mergeAndAutoSplit('合并后自动分章');
+
+  const MultiFileImportMode(this.label);
+  final String label;
+}
+
+class ImportedSourceFile {
+  const ImportedSourceFile({
+    required this.id,
+    required this.fileName,
+    required this.baseName,
+    required this.content,
+    required this.wordCount,
+  });
+
+  final String id;
+  final String fileName;
+  final String baseName;
+  final String content;
+  final int wordCount;
+}
+
 class SplitChapterDraft {
   const SplitChapterDraft({
     required this.title,
@@ -23,6 +47,18 @@ class SplitChapterDraft {
   final String title;
   final String content;
   final int wordCount;
+
+  SplitChapterDraft copyWith({
+    String? title,
+    String? content,
+    int? wordCount,
+  }) {
+    return SplitChapterDraft(
+      title: title ?? this.title,
+      content: content ?? this.content,
+      wordCount: wordCount ?? this.wordCount,
+    );
+  }
 }
 
 class ChapterSplitterService {
@@ -296,4 +332,185 @@ class ChapterSplitterService {
     }
     return chapters;
   }
+
+  // ---------------------------------------------------------------------------
+  // Multi-File Batch Import & Natural Chapter Ordering (Chinese + Arabic)
+  // ---------------------------------------------------------------------------
+
+  static final RegExp _leadingChapterTagRegex = RegExp(
+    r'^(?:第[零一二三四五六七八九十百千万两〇0-9]{1,8}[章回节话幕集部篇]|(?:序章|序幕|楔子|引子|前言|终章|尾声|后记|番外)|(?:Chapter|CHAPTER)\s+[0-9]+)',
+  );
+
+  static final RegExp _pureNumberTitleRegex = RegExp(r'^[0-9零一二三四五六七八九十百千万两〇\s_\-.]+$');
+
+  static final RegExp _tokenRegex = RegExp(
+    r'([0-9]+|[零一二三四五六七八九十百千万两〇]+|[^0-9零一二三四五六七八九十百千万两〇]+)',
+  );
+
+  /// Parses common Chinese numerals (零..九千九百九十九) into integers for natural sorting.
+  static int? parseChineseNumeral(String text) {
+    if (text.isEmpty) return null;
+    const digits = {
+      '零': 0,
+      '〇': 0,
+      '一': 1,
+      '二': 2,
+      '两': 2,
+      '三': 3,
+      '四': 4,
+      '五': 5,
+      '六': 6,
+      '七': 7,
+      '八': 8,
+      '九': 9,
+    };
+    const units = {'十': 10, '百': 100, '千': 1000, '万': 10000};
+
+    var total = 0;
+    var section = 0;
+    var current = 0;
+    var hasDigit = false;
+
+    for (final rune in text.runes) {
+      final ch = String.fromCharCode(rune);
+      if (digits.containsKey(ch)) {
+        current = digits[ch]!;
+        hasDigit = true;
+      } else if (units.containsKey(ch)) {
+        final unit = units[ch]!;
+        if (unit == 10000) {
+          section = (section + (hasDigit ? current : 1)) * 10000;
+          total += section;
+          section = 0;
+          current = 0;
+          hasDigit = false;
+        } else {
+          final val = hasDigit ? current : 1;
+          section += val * unit;
+          current = 0;
+          hasDigit = false;
+        }
+      } else {
+        return null;
+      }
+    }
+    return total + section + current;
+  }
+
+  static int _specialPrefixRank(String s) {
+    final t = s.trim();
+    if (RegExp(r'^(序章|序幕|楔子|引子|前言|Prologue)', caseSensitive: false)
+        .hasMatch(t)) {
+      return -1;
+    }
+    if (RegExp(r'^(终章|尾声|后记|番外|Epilogue)', caseSensitive: false)
+        .hasMatch(t)) {
+      return 1;
+    }
+    return 0;
+  }
+
+  /// Natural comparator supporting both Arabic (`2.txt` < `10.txt`) and Chinese
+  /// chapter numerals (`第二章.txt` < `第十章.txt`), plus preface/epilogue ordering.
+  static int naturalCompareFileNames(String a, String b) {
+    final rankA = _specialPrefixRank(a);
+    final rankB = _specialPrefixRank(b);
+    if (rankA != rankB) return rankA.compareTo(rankB);
+
+    final tokensA = _tokenRegex.allMatches(a).map((m) => m.group(0)!).toList();
+    final tokensB = _tokenRegex.allMatches(b).map((m) => m.group(0)!).toList();
+    final len = tokensA.length < tokensB.length ? tokensA.length : tokensB.length;
+
+    for (var i = 0; i < len; i++) {
+      final ta = tokensA[i];
+      final tb = tokensB[i];
+      if (ta == tb) continue;
+
+      final numA = int.tryParse(ta) ?? parseChineseNumeral(ta);
+      final numB = int.tryParse(tb) ?? parseChineseNumeral(tb);
+      if (numA != null && numB != null) {
+        if (numA != numB) return numA.compareTo(numB);
+        continue;
+      }
+      final cmp = ta.toLowerCase().compareTo(tb.toLowerCase());
+      if (cmp != 0) return cmp;
+    }
+    return tokensA.length.compareTo(tokensB.length);
+  }
+
+  /// Sorts a list of uploaded source files in natural story order.
+  static List<ImportedSourceFile> sortFilesNaturally(
+    List<ImportedSourceFile> files,
+  ) {
+    final copy = List<ImportedSourceFile>.from(files);
+    copy.sort((a, b) => naturalCompareFileNames(a.baseName, b.baseName));
+    return copy;
+  }
+
+  /// Converts one or multiple uploaded files into ordered [SplitChapterDraft]s.
+  static List<SplitChapterDraft> buildDraftsFromFiles(
+    List<ImportedSourceFile> files, {
+    required MultiFileImportMode multiMode,
+    bool autoNumberChapters = true,
+    SplitMode splitMode = SplitMode.smartHeading,
+    int wordsPerChapter = 3000,
+    String customDelimiter = '###',
+    bool includeLooseNumberHeadings = false,
+  }) {
+    if (files.isEmpty) return const [];
+
+    if (files.length == 1 || multiMode == MultiFileImportMode.mergeAndAutoSplit) {
+      final combined = files.map((f) => f.content.trim()).where((s) => s.isNotEmpty).join('\n\n');
+      return split(
+        combined,
+        mode: splitMode,
+        wordsPerChapter: wordsPerChapter,
+        customDelimiter: customDelimiter,
+        includeLooseNumberHeadings: includeLooseNumberHeadings,
+      );
+    }
+
+    // One file per chapter mode
+    final drafts = <SplitChapterDraft>[];
+    for (var i = 0; i < files.length; i++) {
+      final file = files[i];
+      final cleanBase = file.baseName.trim();
+      final lines = file.content.replaceAll('\r\n', '\n').trim().split('\n');
+      var body = file.content.trim();
+      var title = cleanBase;
+
+      // If the very first line of the file is identical to the filename or is a clean chapter heading when filename is purely numeric
+      if (lines.isNotEmpty) {
+        final firstLine = lines.first.trim();
+        if (firstLine == cleanBase && lines.length > 1) {
+          body = lines.sublist(1).join('\n').trim();
+        } else if (_pureNumberTitleRegex.hasMatch(cleanBase) &&
+            firstLine.length <= 36 &&
+            _smartHeadingRegex.hasMatch(firstLine)) {
+          title = firstLine;
+          body = lines.length > 1 ? lines.sublist(1).join('\n').trim() : '';
+        }
+      }
+
+      if (autoNumberChapters && !_leadingChapterTagRegex.hasMatch(title)) {
+        if (title.isEmpty || _pureNumberTitleRegex.hasMatch(title)) {
+          title = '第${i + 1}章';
+        } else {
+          title = '第${i + 1}章 $title';
+        }
+      } else if (title.isEmpty) {
+        title = '第${i + 1}章';
+      }
+
+      drafts.add(
+        SplitChapterDraft(
+          title: title,
+          content: body,
+          wordCount: CjkWordCounter.count(body),
+        ),
+      );
+    }
+    return drafts;
+  }
 }
+

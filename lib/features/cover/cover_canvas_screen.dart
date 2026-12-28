@@ -10,16 +10,20 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import '../../core/theme/paper_background.dart';
 import '../../core/theme/wood_tokens.dart';
+import '../../core/utils/cjk_word_counter.dart';
 import '../../core/utils/color_utils.dart';
+import '../../core/utils/dominant_color_extractor.dart';
 import '../../domain/models/entities.dart';
 import '../../providers/app_providers.dart';
+import '../bookshelf/widgets/book_3d_widget.dart';
 import 'color_picker_sheet.dart';
 
-/// Progressive Freeform Cover Canvas:
-/// - Starts minimalist (pure solid color + title) with full custom color picker
-/// - Supports uploading a full cover image to replace the background
-/// - Supports PPT-style multi-image layers: freely drag, pinch-zoom, rotate,
-///   corner-handle scale/rotate, reorder z-index, and delete.
+/// Progressive Freeform Book Exterior Studio:
+/// - Front Cover: pure solid color, full cover image, or PPT-style multi-image collage
+/// - Auto-Dominant Tone: extracts the dominant color of uploaded/rendered covers so
+///   the 3D spine & back cover automatically harmonize (e.g. dark cover -> dark spine & back)
+/// - Custom Spine & Back Cover: override with custom color or uploaded image anytime,
+///   or reset back to auto-follow cover tone, with instant 3D preview.
 class CoverCanvasScreen extends ConsumerStatefulWidget {
   const CoverCanvasScreen({
     super.key,
@@ -37,10 +41,17 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
   final ImagePicker _imagePicker = ImagePicker();
   final Uuid _uuid = const Uuid();
 
+  int _activeFaceIndex = 0; // 0: 封面, 1: 书脊, 2: 封底
+
   late String _coverColorHex;
   late String _titleColorHex;
   late bool _showTitle;
   String? _fullCoverPath;
+  String? _coverDominantColorHex;
+  String? _spineColorHex;
+  String? _spineImagePath;
+  String? _backCoverColorHex;
+  String? _backCoverImagePath;
   late List<CoverLayer> _layers;
   String? _selectedLayerId;
   bool _saving = false;
@@ -63,9 +74,30 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
     _titleColorHex = widget.book.coverTitleColorHex;
     _showTitle = widget.book.showTitleOnCover;
     _fullCoverPath = widget.book.fullCoverImagePath;
+    _coverDominantColorHex = widget.book.coverDominantColorHex;
+    _spineColorHex = widget.book.spineColorHex;
+    _spineImagePath = widget.book.spineImagePath;
+    _backCoverColorHex = widget.book.backCoverColorHex;
+    _backCoverImagePath = widget.book.backCoverImagePath;
     _layers = List<CoverLayer>.from(widget.book.coverLayers)
       ..sort((a, b) => a.zIndex.compareTo(b.zIndex));
+
+    // Backfill dominant color automatically if book already had an uploaded cover
+    if (_coverDominantColorHex == null &&
+        _fullCoverPath != null &&
+        _fullCoverPath!.isNotEmpty) {
+      _extractDominantFromPath(_fullCoverPath!);
+    }
   }
+
+  String get _effectiveAutoColorHex =>
+      _coverDominantColorHex ?? _coverColorHex;
+
+  String get _effectiveSpineHex =>
+      _spineColorHex ?? _effectiveAutoColorHex;
+
+  String get _effectiveBackHex =>
+      _backCoverColorHex ?? _effectiveAutoColorHex;
 
   CoverLayer? get _selectedLayer {
     if (_selectedLayerId == null) return null;
@@ -73,6 +105,35 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
       if (l.id == _selectedLayerId) return l;
     }
     return null;
+  }
+
+  Book _buildPreviewBook() {
+    return widget.book.copyWith(
+      coverColorHex: _coverColorHex,
+      coverTitleColorHex: _titleColorHex,
+      showTitleOnCover: _showTitle,
+      fullCoverImagePath: _fullCoverPath,
+      clearFullCoverImage: _fullCoverPath == null,
+      coverLayers: _layers,
+      clearCoverSnapshot: true,
+      coverDominantColorHex: _coverDominantColorHex,
+      clearCoverDominantColor: _coverDominantColorHex == null,
+      spineColorHex: _spineColorHex,
+      clearSpineColor: _spineColorHex == null,
+      spineImagePath: _spineImagePath,
+      clearSpineImage: _spineImagePath == null,
+      backCoverColorHex: _backCoverColorHex,
+      clearBackCoverColor: _backCoverColorHex == null,
+      backCoverImagePath: _backCoverImagePath,
+      clearBackCoverImage: _backCoverImagePath == null,
+    );
+  }
+
+  Future<void> _extractDominantFromPath(String path) async {
+    final hex = await DominantColorExtractor.extractHexFromFile(path);
+    if (hex != null && mounted) {
+      setState(() => _coverDominantColorHex = hex);
+    }
   }
 
   Future<String?> _pickAndPersistImage(String prefix) async {
@@ -103,7 +164,8 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
     if (picked == null) return;
     setState(() {
       _coverColorHex = ColorUtils.toHex(picked);
-      _fullCoverPath = null; // Switching to solid color mode
+      _fullCoverPath = null;
+      _coverDominantColorHex = null;
       _titleColorHex = ColorUtils.toHex(ColorUtils.autoReadableTextColor(picked));
     });
   }
@@ -123,10 +185,51 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
   Future<void> _uploadFullCover() async {
     final path = await _pickAndPersistImage('full_${widget.book.id}');
     if (path == null) return;
+    final dominant = await DominantColorExtractor.extractHexFromFile(path);
+    if (!mounted) return;
     setState(() {
       _fullCoverPath = path;
+      _coverDominantColorHex = dominant;
       _selectedLayerId = null;
     });
+  }
+
+  Future<void> _pickSpineColor() async {
+    final picked = await showCozyColorPicker(
+      context,
+      initialColor: ColorUtils.fromHex(_effectiveSpineHex),
+      title: '自定义书脊颜色',
+    );
+    if (picked == null) return;
+    setState(() {
+      _spineColorHex = ColorUtils.toHex(picked);
+      _spineImagePath = null;
+    });
+  }
+
+  Future<void> _uploadSpineImage() async {
+    final path = await _pickAndPersistImage('spine_${widget.book.id}');
+    if (path == null || !mounted) return;
+    setState(() => _spineImagePath = path);
+  }
+
+  Future<void> _pickBackColor() async {
+    final picked = await showCozyColorPicker(
+      context,
+      initialColor: ColorUtils.fromHex(_effectiveBackHex),
+      title: '自定义封底颜色',
+    );
+    if (picked == null) return;
+    setState(() {
+      _backCoverColorHex = ColorUtils.toHex(picked);
+      _backCoverImagePath = null;
+    });
+  }
+
+  Future<void> _uploadBackImage() async {
+    final path = await _pickAndPersistImage('back_${widget.book.id}');
+    if (path == null || !mounted) return;
+    setState(() => _backCoverImagePath = path);
   }
 
   Future<void> _addStickerLayer() async {
@@ -183,17 +286,84 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
     _layers.sort((a, b) => a.zIndex.compareTo(b.zIndex));
   }
 
+  void _openLive3DPreview() {
+    final previewBook = _buildPreviewBook();
+    double rotY = 0.52;
+    double rotX = -0.06;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final theme = Theme.of(ctx);
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text('3D 效果预览', style: theme.textTheme.titleLarge),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: () {
+                        final norm = rotY.abs() % (2 * math.pi);
+                        final showingBack =
+                            norm > math.pi / 2 && norm < 3 * math.pi / 2;
+                        setSheetState(() {
+                          rotY = showingBack ? 0.52 : math.pi - 0.3;
+                          rotX = -0.06;
+                        });
+                      },
+                      child: const Text('翻转封面/封底'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text('滑动旋转查看封面、书脊与封底', style: theme.textTheme.bodySmall),
+                const SizedBox(height: 10),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onPanUpdate: (d) {
+                    setSheetState(() {
+                      rotY -= d.delta.dx * 0.015;
+                      rotX = (rotX + d.delta.dy * 0.008).clamp(-0.45, 0.45);
+                    });
+                  },
+                  child: SizedBox(
+                    height: 280,
+                    child: Center(
+                      child: Book3DWidget(
+                        book: previewBook,
+                        bookNumber: 1,
+                        width: 162,
+                        height: 218,
+                        rotationY: rotY,
+                        rotationX: rotX,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _saveCover() async {
     if (_saving) return;
     setState(() {
       _saving = true;
-      _selectedLayerId = null; // Hide selection dashed frame before capturing snapshot
+      _selectedLayerId = null;
     });
 
-    // Wait one frame so selection handles disappear cleanly before PNG snapshot capture
     await Future.delayed(const Duration(milliseconds: 60));
 
     String? snapshotPath;
+    String? dominantHex = _coverDominantColorHex;
     try {
       final boundary = _canvasBoundaryKey.currentContext?.findRenderObject()
           as RenderRepaintBoundary?;
@@ -201,6 +371,7 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
         final image = await boundary.toImage(pixelRatio: 2.5);
         final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
         if (byteData != null) {
+          final pngBytes = byteData.buffer.asUint8List();
           final appDir = await getApplicationDocumentsDirectory();
           final coversDir = Directory(p.join(appDir.path, 'woodquill_covers'));
           if (!await coversDir.exists()) {
@@ -212,15 +383,23 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
               'snap_${widget.book.id}_${DateTime.now().millisecondsSinceEpoch}.png',
             ),
           );
-          await snapFile.writeAsBytes(byteData.buffer.asUint8List());
+          await snapFile.writeAsBytes(pngBytes);
           snapshotPath = snapFile.path;
+
+          // Extract dominant color whenever cover uses an uploaded image or PPT layers
+          if (_fullCoverPath != null || _layers.isNotEmpty) {
+            dominantHex =
+                await DominantColorExtractor.extractHexFromImageBytes(pngBytes) ??
+                    dominantHex;
+          } else {
+            dominantHex = null;
+          }
         }
       }
     } catch (_) {
-      // Even if snapshot capture fails, live layers & JSON are still preserved
+      // Live layers & JSON are still preserved even if snapshot fails
     }
 
-    // Normalize zIndex sequentially
     final normalizedLayers = <CoverLayer>[];
     for (var i = 0; i < _layers.length; i++) {
       normalizedLayers.add(_layers[i].copyWith(zIndex: i));
@@ -235,6 +414,16 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
       coverLayers: normalizedLayers,
       coverSnapshotPath: snapshotPath,
       clearCoverSnapshot: snapshotPath == null,
+      coverDominantColorHex: dominantHex,
+      clearCoverDominantColor: dominantHex == null,
+      spineColorHex: _spineColorHex,
+      clearSpineColor: _spineColorHex == null,
+      spineImagePath: _spineImagePath,
+      clearSpineImage: _spineImagePath == null,
+      backCoverColorHex: _backCoverColorHex,
+      clearBackCoverColor: _backCoverColorHex == null,
+      backCoverImagePath: _backCoverImagePath,
+      clearBackCoverImage: _backCoverImagePath == null,
     );
 
     await ref.read(repositoryProvider).updateBook(updatedBook);
@@ -258,8 +447,13 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
-          title: const Text('编辑封面'),
+          title: const Text('装帧与封面'),
           actions: [
+            IconButton(
+              tooltip: '3D 预览',
+              icon: const Icon(Icons.view_in_ar_rounded, size: 21),
+              onPressed: _openLive3DPreview,
+            ),
             Padding(
               padding: const EdgeInsets.only(right: 12),
               child: FilledButton(
@@ -280,102 +474,503 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
                           color: Colors.white,
                         ),
                       )
-                    : const Text('保存封面'),
+                    : const Text('保存'),
               ),
             ),
           ],
         ),
         body: Column(
           children: [
-            // Interactive 3:4 PPT-style Canvas Area
-            Expanded(
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: () => setState(() => _selectedLayerId = null),
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 12),
-                    child: _buildInteractiveCanvas(),
-                  ),
+            // Face Switcher: 封面 | 书脊 | 封底
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+              child: Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: WoodTokens.surfaceFor(skin),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: WoodTokens.dividerFor(skin)),
+                ),
+                child: Row(
+                  children: [
+                    _buildFaceTab(0, '封面', skin),
+                    _buildFaceTab(1, '书脊', skin),
+                    _buildFaceTab(2, '封底', skin),
+                  ],
                 ),
               ),
             ),
 
-            // Selected layer PPT fine-tune inspector (Scale / Rotate / Z-order / Delete)
-            if (selected != null) _buildSelectedLayerBar(selected, theme, skin),
+            // Stage (IndexedStack keeps front cover boundary mounted for clean snapshot on save)
+            Expanded(
+              child: IndexedStack(
+                index: _activeFaceIndex,
+                children: [
+                  // 0: Front Cover PPT Canvas
+                  GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTap: () => setState(() => _selectedLayerId = null),
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 36,
+                          vertical: 10,
+                        ),
+                        child: _buildInteractiveCanvas(),
+                      ),
+                    ),
+                  ),
+                  // 1: Spine Preview
+                  _buildSpinePreviewStage(skin, theme),
+                  // 2: Back Cover Preview
+                  _buildBackCoverPreviewStage(skin, theme),
+                ],
+              ),
+            ),
 
-            // Bottom primary cover tool dock
+            // Selected layer PPT fine-tune inspector (Front Cover only)
+            if (_activeFaceIndex == 0 && selected != null)
+              _buildSelectedLayerBar(selected, theme, skin),
+
+            // Contextual bottom dock per face
             Container(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
               decoration: BoxDecoration(
                 color: WoodTokens.cardFor(skin),
                 border: Border(
                   top: BorderSide(color: WoodTokens.dividerFor(skin)),
                 ),
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(22)),
               ),
               child: SafeArea(
                 top: false,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
-                      children: [
-                        _CoverToolButton(
-                          icon: Icons.palette_outlined,
-                          label: '纯色底色',
-                          onTap: _pickSolidColor,
-                        ),
-                        _CoverToolButton(
-                          icon: Icons.image_outlined,
-                          label: _fullCoverPath == null ? '整张封面' : '换整张封面',
-                          onTap: _uploadFullCover,
-                        ),
-                        _CoverToolButton(
-                          icon: Icons.add_photo_alternate_outlined,
-                          label: '添加图片',
-                          highlight: true,
-                          onTap: _addStickerLayer,
-                        ),
-                        _CoverToolButton(
-                          icon: Icons.title_rounded,
-                          label: _showTitle ? '标题字色' : '标题已隐藏',
-                          onTap: _pickTitleColor,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: SwitchListTile.adaptive(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(
-                              '在封面上显示书名',
-                              style: theme.textTheme.bodyMedium,
-                            ),
-                            value: _showTitle,
-                            activeTrackColor: WoodTokens.accentTerracotta,
-                            onChanged: (v) => setState(() => _showTitle = v),
-                          ),
-                        ),
-                        if (_fullCoverPath != null)
-                          TextButton.icon(
-                            onPressed: () => setState(() => _fullCoverPath = null),
-                            icon: const Icon(Icons.refresh, size: 16),
-                            label: const Text('恢复纯色底'),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
+                child: _activeFaceIndex == 0
+                    ? _buildFrontCoverDock(theme)
+                    : (_activeFaceIndex == 1
+                        ? _buildSpineDock(theme)
+                        : _buildBackCoverDock(theme)),
               ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildFaceTab(int idx, String label, PaperSkin skin) {
+    final selected = _activeFaceIndex == idx;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() {
+          _activeFaceIndex = idx;
+          _selectedLayerId = null;
+        }),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? WoodTokens.cardFor(skin) : Colors.transparent,
+            borderRadius: BorderRadius.circular(11),
+            boxShadow: selected
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.06),
+                      blurRadius: 4,
+                      offset: const Offset(0, 1),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected
+                  ? WoodTokens.accentTerracotta
+                  : WoodTokens.subtleInkFor(skin),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFrontCoverDock(ThemeData theme) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            _CoverToolButton(
+              icon: Icons.palette_outlined,
+              label: '纯色底色',
+              onTap: _pickSolidColor,
+            ),
+            _CoverToolButton(
+              icon: Icons.image_outlined,
+              label: _fullCoverPath == null ? '整张封面' : '换整张封面',
+              onTap: _uploadFullCover,
+            ),
+            _CoverToolButton(
+              icon: Icons.add_photo_alternate_outlined,
+              label: '添加图片',
+              highlight: true,
+              onTap: _addStickerLayer,
+            ),
+            _CoverToolButton(
+              icon: Icons.title_rounded,
+              label: _showTitle ? '标题字色' : '标题已隐藏',
+              onTap: _pickTitleColor,
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: SwitchListTile.adaptive(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  '在封面上显示书名',
+                  style: theme.textTheme.bodyMedium,
+                ),
+                value: _showTitle,
+                activeTrackColor: WoodTokens.accentTerracotta,
+                onChanged: (v) => setState(() => _showTitle = v),
+              ),
+            ),
+            if (_fullCoverPath != null)
+              TextButton.icon(
+                onPressed: () => setState(() {
+                  _fullCoverPath = null;
+                  _coverDominantColorHex = null;
+                }),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('恢复纯色底'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSpinePreviewStage(PaperSkin skin, ThemeData theme) {
+    final baseColor = ColorUtils.fromHex(_effectiveSpineHex);
+    final spineColor = _spineColorHex != null
+        ? baseColor
+        : Color.lerp(baseColor, Colors.black, 0.08)!;
+    final textColor = ColorUtils.autoReadableTextColor(spineColor);
+    final hasCustomImg = _spineImagePath != null &&
+        _spineImagePath!.isNotEmpty &&
+        File(_spineImagePath!).existsSync();
+    final isAuto = _spineColorHex == null && !hasCustomImg;
+    final chars = widget.book.title.trim().runes.map(String.fromCharCode).toList();
+    final displayChars =
+        chars.length > 11 ? [...chars.take(10), '…'] : chars;
+
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 72,
+            height: 288,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF4A3828).withValues(alpha: 0.24),
+                  blurRadius: 18,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: hasCustomImg
+                  ? Image.file(File(_spineImagePath!), fit: BoxFit.cover)
+                  : Container(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            Color.lerp(spineColor, Colors.black, 0.12)!,
+                            spineColor,
+                            Color.lerp(spineColor, Colors.white, 0.08)!,
+                            spineColor,
+                          ],
+                          stops: const [0.0, 0.25, 0.55, 1.0],
+                        ),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 16,
+                        horizontal: 6,
+                      ),
+                      child: Column(
+                        children: [
+                          Text(
+                            '01',
+                            style: TextStyle(
+                              color: textColor.withValues(alpha: 0.78),
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Container(
+                            width: 34,
+                            height: 1,
+                            color: textColor.withValues(alpha: 0.2),
+                          ),
+                          const SizedBox(height: 12),
+                          Expanded(
+                            child: Center(
+                              child: Text(
+                                displayChars.join('\n'),
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: textColor.withValues(alpha: 0.94),
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: textColor.withValues(alpha: 0.55),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            decoration: BoxDecoration(
+              color: WoodTokens.surfaceFor(skin),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!hasCustomImg) ...[
+                  Container(
+                    width: 12,
+                    height: 12,
+                    decoration: BoxDecoration(
+                      color: spineColor,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: WoodTokens.dividerFor(skin)),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                ],
+                Text(
+                  hasCustomImg
+                      ? '自定义书脊图片'
+                      : (isAuto ? '自动跟随封面主色调' : '自定义书脊颜色'),
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSpineDock(ThemeData theme) {
+    final isCustomized = _spineColorHex != null || _spineImagePath != null;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceAround,
+      children: [
+        _CoverToolButton(
+          icon: Icons.palette_outlined,
+          label: '书脊颜色',
+          onTap: _pickSpineColor,
+        ),
+        _CoverToolButton(
+          icon: Icons.image_outlined,
+          label: _spineImagePath == null ? '上传书脊图' : '更换书脊图',
+          highlight: true,
+          onTap: _uploadSpineImage,
+        ),
+        _CoverToolButton(
+          icon: Icons.auto_awesome_outlined,
+          label: isCustomized ? '恢复跟随封面' : '已跟随封面',
+          onTap: () => setState(() {
+            _spineColorHex = null;
+            _spineImagePath = null;
+          }),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBackCoverPreviewStage(PaperSkin skin, ThemeData theme) {
+    final backBase = ColorUtils.fromHex(_effectiveBackHex);
+    final backColor = _backCoverColorHex != null
+        ? backBase
+        : Color.lerp(backBase, Colors.black, 0.03)!;
+    final textColor = ColorUtils.autoReadableTextColor(backColor);
+    final hasCustomImg = _backCoverImagePath != null &&
+        _backCoverImagePath!.isNotEmpty &&
+        File(_backCoverImagePath!).existsSync();
+    final isAuto = _backCoverColorHex == null && !hasCustomImg;
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 42, vertical: 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: AspectRatio(
+                aspectRatio: 3 / 4,
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF4A3828).withValues(alpha: 0.22),
+                        blurRadius: 20,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: hasCustomImg
+                        ? Image.file(
+                            File(_backCoverImagePath!),
+                            fit: BoxFit.cover,
+                          )
+                        : Container(
+                            padding: const EdgeInsets.all(24),
+                            color: backColor,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text(
+                                  widget.book.title,
+                                  textAlign: TextAlign.center,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: textColor,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                Text(
+                                  widget.book.synopsis.trim().isNotEmpty
+                                      ? widget.book.synopsis.trim()
+                                      : (widget.book.authorName.trim().isEmpty
+                                          ? 'WoodQuill'
+                                          : widget.book.authorName.trim()),
+                                  textAlign: TextAlign.center,
+                                  maxLines: 6,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: textColor.withValues(alpha: 0.78),
+                                    fontSize: 13,
+                                    height: 1.6,
+                                  ),
+                                ),
+                                const Spacer(),
+                                Text(
+                                  CjkWordCounter.formatCompact(
+                                    widget.book.totalWordCount,
+                                  ),
+                                  style: TextStyle(
+                                    color: textColor.withValues(alpha: 0.65),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              decoration: BoxDecoration(
+                color: WoodTokens.surfaceFor(skin),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!hasCustomImg) ...[
+                    Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: backColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: WoodTokens.dividerFor(skin)),
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                  ],
+                  Text(
+                    hasCustomImg
+                        ? '自定义封底图片'
+                        : (isAuto ? '自动跟随封面主色调' : '自定义封底颜色'),
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBackCoverDock(ThemeData theme) {
+    final isCustomized =
+        _backCoverColorHex != null || _backCoverImagePath != null;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceAround,
+      children: [
+        _CoverToolButton(
+          icon: Icons.palette_outlined,
+          label: '封底颜色',
+          onTap: _pickBackColor,
+        ),
+        _CoverToolButton(
+          icon: Icons.image_outlined,
+          label: _backCoverImagePath == null ? '上传封底图' : '更换封底图',
+          highlight: true,
+          onTap: _uploadBackImage,
+        ),
+        _CoverToolButton(
+          icon: Icons.auto_awesome_outlined,
+          label: isCustomized ? '恢复跟随封面' : '已跟随封面',
+          onTap: () => setState(() {
+            _backCoverColorHex = null;
+            _backCoverImagePath = null;
+          }),
+        ),
+      ],
     );
   }
 
