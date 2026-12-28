@@ -8,16 +8,21 @@ import '../../core/utils/cjk_word_counter.dart';
 import '../../domain/models/entities.dart';
 import '../../domain/models/rich_text_models.dart';
 import '../../providers/app_providers.dart';
+import 'editor_side_panel.dart';
+import 'paragraph_reorder_screen.dart';
+import 'version_diff_screen.dart';
 
 class PaperEditorScreen extends ConsumerStatefulWidget {
   const PaperEditorScreen({
     super.key,
     required this.book,
     required this.chapter,
+    this.initialSearchQuery,
   });
 
   final Book book;
   final Chapter chapter;
+  final String? initialSearchQuery;
 
   @override
   ConsumerState<PaperEditorScreen> createState() => _PaperEditorScreenState();
@@ -26,12 +31,19 @@ class PaperEditorScreen extends ConsumerStatefulWidget {
 class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  final FocusNode _bodyFocusNode = FocusNode();
+  final TextEditingController _findCtrl = TextEditingController();
 
   late TextEditingController _titleController;
   late WoodQuillRichController _richController;
   late EditorFontFamily _fontFamily;
   late double _fontSize;
   late bool _isCompleted;
+
+  // Parallel Versions (layers) state
+  ChapterVersion? _currentVersion;
+  int _versionCount = 1;
+  int _drawerInitialTab = 0; // 0: 设定, 1: 留存, 2: 版本
 
   Timer? _debounceTimer;
   bool _isDirty = false;
@@ -41,8 +53,10 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
   int _currentWordCount = 0;
   String _prevPlainTextForAutoIndent = '';
 
-  String _codexSearchQuery = '';
-  CodexEntry? _expandedQuickPeekEntry;
+  // In-chapter find state
+  bool _showFindBar = false;
+  List<int> _matchOffsets = const [];
+  int _activeMatchIndex = -1;
 
   @override
   void initState() {
@@ -69,6 +83,32 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
 
     _titleController.addListener(_onContentChanged);
     _richController.addListener(_onRichControllerChanged);
+
+    _initParallelVersions();
+
+    final initQ = widget.initialSearchQuery?.trim();
+    if (initQ != null && initQ.isNotEmpty) {
+      _showFindBar = true;
+      _findCtrl.text = initQ;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _runInChapterFind(initQ, jumpToFirst: true);
+      });
+    }
+  }
+
+  Future<void> _initParallelVersions() async {
+    final repo = ref.read(repositoryProvider);
+    final versions = await repo.ensureChapterVersions(widget.chapter);
+    if (!mounted || versions.isEmpty) return;
+    final active = versions.firstWhere(
+      (v) => v.isActive,
+      orElse: () => versions.first,
+    );
+    setState(() {
+      _currentVersion = active;
+      _versionCount = versions.length;
+    });
+    triggerDataRefresh(ref);
   }
 
   @override
@@ -79,6 +119,8 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     _richController.removeListener(_onRichControllerChanged);
     _titleController.dispose();
     _richController.dispose();
+    _findCtrl.dispose();
+    _bodyFocusNode.dispose();
     super.dispose();
   }
 
@@ -91,11 +133,435 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     }
   }
 
+  void _openSidePanelTab(int tabIndex) {
+    setState(() => _drawerInitialTab = tabIndex);
+    _scaffoldKey.currentState?.openEndDrawer();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Clipbox Stash (留存 / 剪下留存)
+  // ---------------------------------------------------------------------------
+
+  Future<void> _stashSelection({required bool cutFromArticle}) async {
+    final selectedDoc = _richController.extractSelectedDocument();
+    if (selectedDoc == null || selectedDoc.plainText.trim().isEmpty) return;
+
+    await ref.read(repositoryProvider).createClipboxItem(
+          bookId: widget.book.id,
+          chapterId: widget.chapter.id,
+          contentDeltaJson: selectedDoc.toDeltaJson(),
+          plainText: selectedDoc.plainText,
+        );
+    triggerDataRefresh(ref);
+
+    if (cutFromArticle) {
+      _richController.deleteSelection();
+      _prevPlainTextForAutoIndent = _richController.text;
+      _onContentChanged();
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(cutFromArticle ? '已剪下并收入留存匣' : '已收入留存匣'),
+          action: SnackBarAction(
+            label: '查看',
+            textColor: WoodTokens.woodBirchLight,
+            onPressed: () => _openSidePanelTab(1),
+          ),
+        ),
+      );
+    }
+  }
+
+  void _insertFromClipbox(ClipboxItem item) {
+    final doc = RichDocument.fromDeltaJson(item.contentDeltaJson);
+    _richController.insertRichDocumentAtCursor(doc);
+    _prevPlainTextForAutoIndent = _richController.text;
+    _onContentChanged();
+    _bodyFocusNode.requestFocus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Paragraph Card Drag-and-Drop Reorder
+  // ---------------------------------------------------------------------------
+
+  Future<void> _openParagraphReorder() async {
+    await _flushSaveNow();
+    if (!mounted) return;
+    final currentDoc = RichDocument(_richController.runs);
+    final reorderedDoc = await Navigator.push<RichDocument?>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ParagraphReorderScreen(
+          bookId: widget.book.id,
+          chapterId: widget.chapter.id,
+          initialDocument: currentDoc,
+          fontFamily: _fontFamily,
+        ),
+      ),
+    );
+    if (reorderedDoc == null || !mounted) return;
+    _richController.replaceDocumentWithHistory(reorderedDoc);
+    _prevPlainTextForAutoIndent = _richController.text;
+    _isDirty = true;
+    await _flushSaveNow();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已更新段落顺序')),
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Parallel Chapter Versions (复制分叉 / 空白版本 / 切换 / 对比差异 / 设为主稿)
+  // ---------------------------------------------------------------------------
+
+  Future<void> _switchToVersion(ChapterVersion target) async {
+    await _flushSaveNow();
+    // Reload latest target from DB
+    final versions =
+        await ref.read(repositoryProvider).getChapterVersions(widget.chapter.id);
+    final freshTarget = versions.firstWhere(
+      (v) => v.id == target.id,
+      orElse: () => target,
+    );
+
+    _richController.loadDeltaJson(freshTarget.contentDeltaJson);
+    _prevPlainTextForAutoIndent = _richController.text;
+    final includePunct =
+        ref.read(appSettingsProvider).includePunctuationInWordCount;
+    final wc = CjkWordCounter.count(
+      _richController.text,
+      includePunctuation: includePunct,
+    );
+
+    if (mounted) {
+      setState(() {
+        _currentVersion = freshTarget;
+        _versionCount = versions.length;
+        _currentWordCount = wc;
+        _isDirty = false;
+      });
+    }
+  }
+
+  Future<void> _forkCurrentVersion() async {
+    await _flushSaveNow();
+    final nameCtrl = TextEditingController(text: '版本 ${_versionCount + 1}');
+    if (!mounted) {
+      nameCtrl.dispose();
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('复制当前版本分叉'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '新版本名称',
+            hintText: '例如：结局 B / 坦白线',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: WoodTokens.accentTerracotta,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('创建并切换'),
+          ),
+        ],
+      ),
+    );
+    final name = nameCtrl.text.trim();
+    nameCtrl.dispose();
+    if (ok != true) return;
+
+    final created = await ref.read(repositoryProvider).createChapterVersion(
+          chapterId: widget.chapter.id,
+          name: name,
+          contentDeltaJson: _richController.toDeltaJson(),
+          plainText: _richController.text,
+          includePunctuation:
+              ref.read(appSettingsProvider).includePunctuationInWordCount,
+        );
+    triggerDataRefresh(ref);
+    if (mounted) {
+      Navigator.pop(context); // close drawer
+      await _switchToVersion(created);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已切换到「${created.name}」')),
+        );
+      }
+    }
+  }
+
+  Future<void> _createBlankVersion() async {
+    await _flushSaveNow();
+    final nameCtrl = TextEditingController(text: '新构思 ${_versionCount + 1}');
+    if (!mounted) {
+      nameCtrl.dispose();
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('新建空白版本'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '版本名称'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: WoodTokens.accentTerracotta,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('创建并切换'),
+          ),
+        ],
+      ),
+    );
+    final name = nameCtrl.text.trim();
+    nameCtrl.dispose();
+    if (ok != true) return;
+
+    final created = await ref.read(repositoryProvider).createChapterVersion(
+          chapterId: widget.chapter.id,
+          name: name,
+          contentDeltaJson: '[{"insert":"\\n"}]',
+          plainText: '',
+        );
+    triggerDataRefresh(ref);
+    if (mounted) {
+      Navigator.pop(context);
+      await _switchToVersion(created);
+    }
+  }
+
+  Future<void> _promoteVersionToMain(ChapterVersion version) async {
+    await _flushSaveNow();
+    await ref.read(repositoryProvider).setActiveChapterVersion(
+          bookId: widget.book.id,
+          chapterId: widget.chapter.id,
+          versionId: version.id,
+        );
+    triggerDataRefresh(ref);
+    if (_currentVersion?.id == version.id) {
+      setState(() => _currentVersion = version.copyWith(isActive: true));
+    } else if (_currentVersion != null) {
+      setState(() => _currentVersion = _currentVersion!.copyWith(isActive: false));
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已将「${version.name}」设为主稿')),
+      );
+    }
+  }
+
+  Future<void> _renameVersion(ChapterVersion version) async {
+    final ctrl = TextEditingController(text: version.name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名版本'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '版本名称'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: WoodTokens.accentTerracotta,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final nextName = ctrl.text.trim();
+    ctrl.dispose();
+    if (ok != true || nextName.isEmpty) return;
+
+    await ref.read(repositoryProvider).renameChapterVersion(version.id, nextName);
+    triggerDataRefresh(ref);
+    if (_currentVersion?.id == version.id && mounted) {
+      setState(() => _currentVersion = _currentVersion!.copyWith(name: nextName));
+    }
+  }
+
+  Future<void> _deleteVersion(ChapterVersion version) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除「${version.name}」？'),
+        content: const Text('删除后无法恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFB84A39),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    final deleted = await ref.read(repositoryProvider).deleteChapterVersion(
+          bookId: widget.book.id,
+          chapterId: widget.chapter.id,
+          versionId: version.id,
+        );
+    if (!deleted) return;
+    triggerDataRefresh(ref);
+
+    final remaining =
+        await ref.read(repositoryProvider).getChapterVersions(widget.chapter.id);
+    if (!mounted || remaining.isEmpty) return;
+    setState(() => _versionCount = remaining.length);
+    if (_currentVersion?.id == version.id) {
+      await _switchToVersion(remaining.first);
+    }
+  }
+
+  Future<void> _openCompareVersions(List<ChapterVersion> versions) async {
+    await _flushSaveNow();
+    final freshVersions =
+        await ref.read(repositoryProvider).getChapterVersions(widget.chapter.id);
+    if (freshVersions.length < 2 || !mounted) return;
+
+    final mainV = freshVersions.firstWhere(
+      (v) => v.isActive,
+      orElse: () => freshVersions.first,
+    );
+    final otherV = freshVersions.firstWhere(
+      (v) => v.id != mainV.id,
+      orElse: () => freshVersions.last,
+    );
+
+    final res = await Navigator.push<VersionDiffActionResult?>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => VersionDiffScreen(
+          bookId: widget.book.id,
+          chapterId: widget.chapter.id,
+          versions: freshVersions,
+          initialBaseId: mainV.id,
+          initialTargetId:
+              (_currentVersion != null && _currentVersion!.id != mainV.id)
+                  ? _currentVersion!.id
+                  : otherV.id,
+        ),
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    final target = freshVersions.firstWhere(
+      (v) => v.id == res.versionId,
+      orElse: () => mainV,
+    );
+    if (res.action == 'promote') {
+      await _promoteVersionToMain(target);
+      await _switchToVersion(target.copyWith(isActive: true));
+    } else if (res.action == 'switch') {
+      await _switchToVersion(target);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // In-chapter Find
+  // ---------------------------------------------------------------------------
+
+  void _runInChapterFind(String rawQuery, {bool jumpToFirst = false}) {
+    final q = rawQuery.trim();
+    if (q.isEmpty) {
+      setState(() {
+        _matchOffsets = const [];
+        _activeMatchIndex = -1;
+      });
+      return;
+    }
+
+    final lowerText = _richController.text.toLowerCase();
+    final lowerQ = q.toLowerCase();
+    final offsets = <int>[];
+    var pos = 0;
+    while (true) {
+      final idx = lowerText.indexOf(lowerQ, pos);
+      if (idx < 0) break;
+      offsets.add(idx);
+      pos = idx + lowerQ.length;
+    }
+
+    setState(() {
+      _matchOffsets = offsets;
+      if (offsets.isEmpty) {
+        _activeMatchIndex = -1;
+      } else if (jumpToFirst ||
+          _activeMatchIndex < 0 ||
+          _activeMatchIndex >= offsets.length) {
+        _activeMatchIndex = 0;
+      }
+    });
+
+    if (offsets.isNotEmpty && _activeMatchIndex >= 0) {
+      _selectMatchAt(_activeMatchIndex, q.length);
+    }
+  }
+
+  void _stepMatch(int delta) {
+    final q = _findCtrl.text.trim();
+    if (_matchOffsets.isEmpty || q.isEmpty) return;
+    final next = (_activeMatchIndex + delta) % _matchOffsets.length;
+    final wrapped = next < 0 ? _matchOffsets.length - 1 : next;
+    setState(() => _activeMatchIndex = wrapped);
+    _selectMatchAt(wrapped, q.length);
+  }
+
+  void _selectMatchAt(int matchIdx, int queryLen) {
+    if (matchIdx < 0 || matchIdx >= _matchOffsets.length) return;
+    final start = _matchOffsets[matchIdx];
+    final end = (start + queryLen).clamp(0, _richController.text.length);
+    _bodyFocusNode.requestFocus();
+    _richController.selection = TextSelection(
+      baseOffset: start,
+      extentOffset: end,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Auto-Save & Snapshots
+  // ---------------------------------------------------------------------------
+
   void _onRichControllerChanged() {
     final settings = ref.read(appSettingsProvider);
     final newText = _richController.text;
 
-    // Gentle auto-indent when user presses Enter in Chinese prose
     if (settings.autoIndentOnEnter &&
         newText.length == _prevPlainTextForAutoIndent.length + 1 &&
         _richController.selection.isValid &&
@@ -143,16 +609,28 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     final includePunct =
         ref.read(appSettingsProvider).includePunctuationInWordCount;
 
-    await repo.saveChapterContent(
-      chapterId: widget.chapter.id,
-      bookId: widget.book.id,
-      title: _titleController.text,
-      contentDeltaJson: deltaJson,
-      plainText: plainText,
-      includePunctuation: includePunct,
-    );
+    if (_currentVersion != null) {
+      await repo.saveChapterVersionContent(
+        versionId: _currentVersion!.id,
+        chapterId: widget.chapter.id,
+        bookId: widget.book.id,
+        chapterTitle: _titleController.text,
+        contentDeltaJson: deltaJson,
+        plainText: plainText,
+        isActiveVersion: _currentVersion!.isActive,
+        includePunctuation: includePunct,
+      );
+    } else {
+      await repo.saveChapterContent(
+        chapterId: widget.chapter.id,
+        bookId: widget.book.id,
+        title: _titleController.text,
+        contentDeltaJson: deltaJson,
+        plainText: plainText,
+        includePunctuation: includePunct,
+      );
+    }
 
-    // Rolling periodic snapshot (every 10 min with >= 120 char delta, or on exit with changes)
     final now = DateTime.now();
     final wordDiff = (_currentWordCount - _lastSnapshotWordCount).abs();
     final shouldAutoSnapshot = (now.difference(_lastSnapshotTime).inMinutes >= 10 &&
@@ -207,7 +685,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     _lastSnapshotWordCount = _currentWordCount;
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已保存当前版本至时光机快照')),
+        const SnackBar(content: Text('已保存当前版本')),
       );
     }
   }
@@ -225,7 +703,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
         final theme = Theme.of(ctx);
         return DraggableScrollableSheet(
           expand: false,
-          initialChildSize: 0.62,
+          initialChildSize: 0.6,
           minChildSize: 0.4,
           maxChildSize: 0.9,
           builder: (_, scrollCtrl) => Column(
@@ -234,9 +712,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                 padding: const EdgeInsets.fromLTRB(20, 14, 16, 10),
                 child: Row(
                   children: [
-                    const Icon(Icons.history_rounded, color: WoodTokens.woodOakWarm),
-                    const SizedBox(width: 8),
-                    Text('章节时光机快照', style: theme.textTheme.titleLarge),
+                    Text('历史快照', style: theme.textTheme.titleLarge),
                     const Spacer(),
                     TextButton.icon(
                       onPressed: () async {
@@ -244,7 +720,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                         await _createManualSnapshot();
                       },
                       icon: const Icon(Icons.bookmark_add_outlined, size: 18),
-                      label: const Text('手动留存'),
+                      label: const Text('保存当前'),
                     ),
                   ],
                 ),
@@ -253,11 +729,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
               Expanded(
                 child: snapshots.isEmpty
                     ? Center(
-                        child: Text(
-                          '还没有历史快照，点击右上角「手动留存」\n或持续写作后将自动为你保存安全备份',
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.bodySmall,
-                        ),
+                        child: Text('暂无历史快照', style: theme.textTheme.bodySmall),
                       )
                     : ListView.separated(
                         controller: scrollCtrl,
@@ -267,13 +739,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                         itemBuilder: (_, i) {
                           final snap = snapshots[i];
                           final timeLabel =
-                              DateFormat('MM/dd HH:mm:ss').format(snap.createdAt);
-                          final badge = switch (snap.triggerType) {
-                            'manual' => '手动快照',
-                            'pre_restore' => '恢复前自动备份',
-                            'exit' => '退出保存',
-                            _ => '自动快照',
-                          };
+                              DateFormat('MM/dd HH:mm').format(snap.createdAt);
                           return InkWell(
                             borderRadius: BorderRadius.circular(14),
                             onTap: () => _confirmRestoreSnapshot(ctx, snap),
@@ -290,26 +756,8 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                                 children: [
                                   Row(
                                     children: [
-                                      Text(timeLabel, style: theme.textTheme.titleMedium),
-                                      const SizedBox(width: 8),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 8,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: WoodTokens.accentTerracottaSoft,
-                                          borderRadius: BorderRadius.circular(8),
-                                        ),
-                                        child: Text(
-                                          badge,
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            color: WoodTokens.accentTerracotta,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
+                                      Text(timeLabel,
+                                          style: theme.textTheme.titleMedium),
                                       const Spacer(),
                                       Text(
                                         '${snap.wordCount} 字',
@@ -320,8 +768,10 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                                   const SizedBox(height: 6),
                                   Text(
                                     snap.plainText.trim().isEmpty
-                                        ? '（空白内容）'
-                                        : snap.plainText.replaceAll('\n', ' ').trim(),
+                                        ? '空白'
+                                        : snap.plainText
+                                            .replaceAll('\n', ' ')
+                                            .trim(),
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                     style: theme.textTheme.bodySmall,
@@ -347,10 +797,8 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     final ok = await showDialog<bool>(
       context: context,
       builder: (dCtx) => AlertDialog(
-        title: const Text('恢复到这个版本？'),
-        content: const Text(
-          '恢复前系统会自动把你当前的内容另存一份安全快照，随时可以反悔。',
-        ),
+        title: const Text('恢复到这个快照？'),
+        content: const Text('当前内容会自动留存一份备份。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dCtx, false),
@@ -361,14 +809,13 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
               backgroundColor: WoodTokens.accentTerracotta,
             ),
             onPressed: () => Navigator.pop(dCtx, true),
-            child: const Text('确认恢复'),
+            child: const Text('恢复'),
           ),
         ],
       ),
     );
     if (ok != true) return;
 
-    // Preserve current draft before restoring
     await ref.read(repositoryProvider).createSnapshot(
           chapterId: widget.chapter.id,
           contentDeltaJson: _richController.toDeltaJson(),
@@ -385,7 +832,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     if (sheetCtx.mounted) Navigator.pop(sheetCtx);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已成功恢复至所选历史版本')),
+        const SnackBar(content: Text('已恢复')),
       );
     }
   }
@@ -403,10 +850,9 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('排版与稿纸设置', style: theme.textTheme.titleLarge),
+                Text('排版与纸张', style: theme.textTheme.titleLarge),
                 const SizedBox(height: 16),
-                Text('正文字体（选中文字时可局部换字体，未选中时切换整章）',
-                    style: theme.textTheme.bodySmall),
+                Text('字体', style: theme.textTheme.bodySmall),
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 10,
@@ -435,12 +881,12 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                   }).toList(),
                 ),
                 const SizedBox(height: 16),
-                Text('稿纸纸感底色', style: theme.textTheme.bodySmall),
+                Text('纸张', style: theme.textTheme.bodySmall),
                 const SizedBox(height: 8),
                 Row(
                   children: [
                     _PaperSkinPill(
-                      label: '燕麦奶油',
+                      label: '奶油',
                       color: WoodTokens.paperCream,
                       selected: settings.paperSkin == PaperSkin.cream,
                       onTap: () {
@@ -453,7 +899,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                     ),
                     const SizedBox(width: 10),
                     _PaperSkinPill(
-                      label: '暖杏手账',
+                      label: '暖杏',
                       color: WoodTokens.paperApricot,
                       selected: settings.paperSkin == PaperSkin.apricot,
                       onTap: () {
@@ -466,7 +912,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                     ),
                     const SizedBox(width: 10),
                     _PaperSkinPill(
-                      label: '夜间暖炭',
+                      label: '夜间',
                       color: WoodTokens.cozyNightBg,
                       textColor: WoodTokens.cozyNightInk,
                       selected: settings.paperSkin == PaperSkin.night,
@@ -524,12 +970,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('文字墨色与高亮标记', style: theme.textTheme.titleLarge),
-              const SizedBox(height: 4),
-              Text(
-                '提示：导出时可选择「保留彩色标记」或一键切换「纯净黑字交稿版」',
-                style: theme.textTheme.bodySmall,
-              ),
+              Text('颜色与高亮', style: theme.textTheme.titleLarge),
               const SizedBox(height: 14),
               Text('文字颜色', style: theme.textTheme.bodySmall),
               const SizedBox(height: 8),
@@ -572,7 +1013,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                 }).toList(),
               ),
               const SizedBox(height: 16),
-              Text('荧光标记底色', style: theme.textTheme.bodySmall),
+              Text('高亮', style: theme.textTheme.bodySmall),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 12,
@@ -647,6 +1088,8 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     final ink = WoodTokens.inkFor(skin);
     final subtle = WoodTokens.subtleInkFor(skin);
     final activeStyle = _richController.activeStyle;
+    final hasSelection = _richController.selection.isValid &&
+        !_richController.selection.isCollapsed;
 
     return PopScope(
       canPop: false,
@@ -660,7 +1103,21 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
         child: Scaffold(
           key: _scaffoldKey,
           backgroundColor: Colors.transparent,
-          endDrawer: _buildCodexQuickPeekDrawer(skin, theme),
+          endDrawer: EditorSidePanel(
+            key: ValueKey('drawer_$_drawerInitialTab'),
+            bookId: widget.book.id,
+            chapterId: widget.chapter.id,
+            initialTab: _drawerInitialTab,
+            currentVersionId: _currentVersion?.id,
+            onInsertClipboxItem: _insertFromClipbox,
+            onSwitchVersion: _switchToVersion,
+            onForkCurrentVersion: _forkCurrentVersion,
+            onCreateBlankVersion: _createBlankVersion,
+            onPromoteVersionToMain: _promoteVersionToMain,
+            onRenameVersion: _renameVersion,
+            onDeleteVersion: _deleteVersion,
+            onOpenCompareVersions: _openCompareVersions,
+          ),
           appBar: AppBar(
             leading: IconButton(
               icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 19),
@@ -672,17 +1129,15 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
             titleSpacing: 0,
             title: Row(
               children: [
-                Flexible(
-                  child: Text(
-                    '$_currentWordCount 字',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: subtle,
-                    ),
+                Text(
+                  '$_currentWordCount 字',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: subtle,
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 7),
                 Container(
                   width: 7,
                   height: 7,
@@ -693,41 +1148,91 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                         : WoodTokens.statusMatcha,
                   ),
                 ),
-                const SizedBox(width: 4),
-                Text(
-                  _isSaving ? '保存中' : (_isDirty ? '编辑中' : '已保存'),
-                  style: TextStyle(fontSize: 12, color: subtle),
-                ),
+                if (_currentVersion != null && _versionCount > 1) ...[
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: () => _openSidePanelTab(2),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: WoodTokens.surfaceFor(skin),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: _currentVersion!.isActive
+                              ? WoodTokens.dividerFor(skin)
+                              : WoodTokens.accentTerracotta,
+                        ),
+                      ),
+                      child: Text(
+                        _currentVersion!.name,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: _currentVersion!.isActive
+                              ? subtle
+                              : WoodTokens.accentTerracotta,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
             actions: [
               IconButton(
-                tooltip: '设定速查小抄（也可右缘左滑）',
-                icon: const Icon(Icons.auto_stories_outlined, size: 21),
-                onPressed: () => _scaffoldKey.currentState?.openEndDrawer(),
+                tooltip: '查找',
+                icon: Icon(
+                  Icons.search_rounded,
+                  size: 20,
+                  color: _showFindBar ? WoodTokens.accentTerracotta : null,
+                ),
+                onPressed: () {
+                  setState(() {
+                    _showFindBar = !_showFindBar;
+                    if (!_showFindBar) {
+                      _matchOffsets = const [];
+                      _activeMatchIndex = -1;
+                    }
+                  });
+                },
               ),
               IconButton(
-                tooltip: '章节时光机快照',
-                icon: const Icon(Icons.history_rounded, size: 21),
-                onPressed: _openSnapshotsSheet,
+                tooltip: '段落重排',
+                icon: const Icon(Icons.view_agenda_outlined, size: 20),
+                onPressed: _openParagraphReorder,
+              ),
+              IconButton(
+                tooltip: '留存匣',
+                icon: const Icon(Icons.bookmarks_outlined, size: 20),
+                onPressed: () => _openSidePanelTab(1),
+              ),
+              IconButton(
+                tooltip: '版本与设定',
+                icon: const Icon(Icons.layers_outlined, size: 20),
+                onPressed: () => _openSidePanelTab(2),
               ),
               PopupMenuButton<String>(
                 icon: const Icon(Icons.more_horiz_rounded),
                 onSelected: (action) async {
                   switch (action) {
+                    case 'codex':
+                      _openSidePanelTab(0);
                     case 'format':
                       _richController.autoFormatChineseParagraphs();
                       _prevPlainTextForAutoIndent = _richController.text;
                       _onContentChanged();
                       if (mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('已整理为标准段首两格缩进')),
+                          const SnackBar(content: Text('已整理段首缩进')),
                         );
                       }
                     case 'paper':
                       _openFontAndPaperSheet();
-                    case 'snapshot':
-                      await _createManualSnapshot();
+                    case 'snapshots':
+                      await _openSnapshotsSheet();
                     case 'toggle_complete':
                       setState(() => _isCompleted = !_isCompleted);
                       await _flushSaveNow();
@@ -737,19 +1242,30 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                       if (fresh != null) {
                         await ref
                             .read(repositoryProvider)
-                            .updateChapterMeta(fresh.copyWith(isCompleted: _isCompleted));
+                            .updateChapterMeta(
+                              fresh.copyWith(isCompleted: _isCompleted),
+                            );
                         triggerDataRefresh(ref);
                       }
                   }
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(
+                    value: 'codex',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.auto_stories_outlined, size: 19),
+                      title: Text('查看设定'),
+                    ),
+                  ),
+                  const PopupMenuItem(
                     value: 'format',
                     child: ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.format_indent_increase_rounded, size: 20),
-                      title: Text('一键规范排版（首行缩进）'),
+                      leading: Icon(Icons.format_indent_increase_rounded, size: 19),
+                      title: Text('首行缩进整理'),
                     ),
                   ),
                   const PopupMenuItem(
@@ -757,17 +1273,17 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                     child: ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.style_outlined, size: 20),
-                      title: Text('字体与稿纸底色'),
+                      leading: Icon(Icons.style_outlined, size: 19),
+                      title: Text('排版与纸张'),
                     ),
                   ),
                   const PopupMenuItem(
-                    value: 'snapshot',
+                    value: 'snapshots',
                     child: ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.bookmark_add_outlined, size: 20),
-                      title: Text('立即保存历史快照'),
+                      leading: Icon(Icons.history_rounded, size: 19),
+                      title: Text('历史快照'),
                     ),
                   ),
                   PopupMenuItem(
@@ -779,9 +1295,9 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                         _isCompleted
                             ? Icons.edit_note_rounded
                             : Icons.check_circle_outline_rounded,
-                        size: 20,
+                        size: 19,
                       ),
-                      title: Text(_isCompleted ? '改回草稿状态' : '标记本章已完稿'),
+                      title: Text(_isCompleted ? '改回草稿' : '标记完稿'),
                     ),
                   ),
                 ],
@@ -791,13 +1307,13 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
           body: Column(
             children: [
               Divider(height: 1, color: WoodTokens.dividerFor(skin)),
+              if (_showFindBar) _buildInChapterFindBar(skin, theme),
               Expanded(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(22, 18, 22, 100),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Clean Chapter Heading Input
                       TextField(
                         controller: _titleController,
                         style: TextStyle(
@@ -808,7 +1324,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                           height: 1.35,
                         ),
                         decoration: InputDecoration(
-                          hintText: '输入章节标题…',
+                          hintText: '章节标题',
                           hintStyle: TextStyle(color: subtle.withValues(alpha: 0.55)),
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
@@ -819,8 +1335,8 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                         maxLines: null,
                       ),
                       const SizedBox(height: 14),
-                      // Distraction-Free Rich Prose Editor
                       TextField(
+                        focusNode: _bodyFocusNode,
                         controller: _richController,
                         maxLines: null,
                         minLines: 18,
@@ -833,7 +1349,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                           letterSpacing: 0.3,
                         ),
                         decoration: InputDecoration(
-                          hintText: '在微黄稿纸上，慢慢写下你的故事…\n\n（右缘左滑可随时呼出角色与世界观设定速查）',
+                          hintText: '开始写作…',
                           hintStyle: TextStyle(
                             color: subtle.withValues(alpha: 0.5),
                             height: 1.8,
@@ -849,11 +1365,116 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                   ),
                 ),
               ),
-              // Floating Latte Capsule Formatting & Chinese Punctuation Bar
+              // Contextual Stash Action Pill when user selects text
+              if (hasSelection) _buildSelectionStashStrip(skin),
               _buildFloatingToolbar(skin, settings.preferCornerQuotes, activeStyle),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildSelectionStashStrip(PaperSkin skin) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          FilledButton.tonalIcon(
+            style: FilledButton.styleFrom(
+              backgroundColor: WoodTokens.surfaceFor(skin),
+              foregroundColor: WoodTokens.inkFor(skin),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: const Size(0, 34),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: WoodTokens.dividerFor(skin)),
+              ),
+            ),
+            onPressed: () => _stashSelection(cutFromArticle: false),
+            icon: const Icon(Icons.bookmark_add_outlined, size: 15),
+            label: const Text('留存', style: TextStyle(fontSize: 12.5)),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: WoodTokens.accentTerracotta,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: const Size(0, 34),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            onPressed: () => _stashSelection(cutFromArticle: true),
+            icon: const Icon(Icons.content_cut_rounded, size: 14),
+            label: const Text('剪下留存', style: TextStyle(fontSize: 12.5)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInChapterFindBar(PaperSkin skin, ThemeData theme) {
+    final countText = _findCtrl.text.trim().isEmpty
+        ? ''
+        : (_matchOffsets.isEmpty
+            ? '0/0'
+            : '${_activeMatchIndex + 1}/${_matchOffsets.length}');
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: WoodTokens.surfaceFor(skin),
+        border: Border(bottom: BorderSide(color: WoodTokens.dividerFor(skin))),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _findCtrl,
+              autofocus: widget.initialSearchQuery == null,
+              onChanged: (v) => _runInChapterFind(v, jumpToFirst: true),
+              style: const TextStyle(fontSize: 13.5),
+              decoration: const InputDecoration(
+                hintText: '在当前章节中查找…',
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              ),
+            ),
+          ),
+          if (countText.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text(countText, style: theme.textTheme.bodySmall),
+            ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '上一处',
+            icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 22),
+            onPressed: _matchOffsets.isEmpty ? null : () => _stepMatch(-1),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '下一处',
+            icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 22),
+            onPressed: _matchOffsets.isEmpty ? null : () => _stepMatch(1),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '关闭',
+            icon: const Icon(Icons.close_rounded, size: 19),
+            onPressed: () {
+              setState(() {
+                _showFindBar = false;
+                _findCtrl.clear();
+                _matchOffsets = const [];
+                _activeMatchIndex = -1;
+              });
+            },
+          ),
+        ],
       ),
     );
   }
@@ -890,7 +1511,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
           scrollDirection: Axis.horizontal,
           child: Row(
             children: [
-              // Font & paper sheet
               _ToolbarChip(
                 label: 'Aa',
                 tooltip: '字体与纸张',
@@ -898,7 +1518,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                 textColor: ink,
               ),
               const SizedBox(width: 4),
-              // Font size step controls
               _ToolbarChip(
                 label: 'A-',
                 tooltip: '减小字号',
@@ -923,7 +1542,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                 textColor: ink,
               ),
               _ToolbarDivider(color: border),
-              // Bold / Italic / Underline
               _ToolbarChip(
                 label: 'B',
                 bold: true,
@@ -958,7 +1576,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                 textColor: ink,
               ),
               const SizedBox(width: 4),
-              // Quick Ink Color dots + full ink/highlight sheet trigger
               GestureDetector(
                 onTap: _openInkAndHighlightSheet,
                 child: Container(
@@ -981,10 +1598,9 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                 ),
               ),
               _ToolbarDivider(color: border),
-              // Chinese punctuation shortcuts
               _ToolbarChip(
                 label: '$quoteOpen $quoteClose',
-                tooltip: '成对引号',
+                tooltip: '引号',
                 onTap: () => _richController.insertPairedQuotes(quoteOpen, quoteClose),
                 textColor: ink,
               ),
@@ -1002,7 +1618,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
               ),
               _ToolbarChip(
                 label: '缩进',
-                tooltip: '插入两格全角缩进',
+                tooltip: '首行缩进',
                 onTap: () => _richController.insertSnippet('　　'),
                 textColor: ink,
               ),
@@ -1039,203 +1655,6 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCodexQuickPeekDrawer(PaperSkin skin, ThemeData theme) {
-    final codexAsync = ref.watch(codexEntriesProvider(widget.book.id));
-    final cardBg = WoodTokens.cardFor(skin);
-    final surfaceBg = WoodTokens.surfaceFor(skin);
-
-    return Drawer(
-      width: MediaQuery.of(context).size.width * 0.80,
-      backgroundColor: cardBg,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.horizontal(left: Radius.circular(24)),
-      ),
-      child: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 16, 12, 10),
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.auto_stories_rounded,
-                    size: 20,
-                    color: WoodTokens.accentTerracotta,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '设定速查小抄',
-                      style: theme.textTheme.titleLarge,
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close_rounded, size: 20),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: TextField(
-                onChanged: (v) => setState(() => _codexSearchQuery = v.trim()),
-                decoration: const InputDecoration(
-                  hintText: '搜索角色、背景、地点…',
-                  prefixIcon: Icon(Icons.search_rounded, size: 19),
-                  isDense: true,
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Expanded(
-              child: codexAsync.when(
-                loading: () => const Center(child: CircularProgressIndicator()),
-                error: (e, _) => Center(child: Text('加载失败：$e')),
-                data: (entries) {
-                  final filtered = entries.where((e) {
-                    if (_codexSearchQuery.isEmpty) return true;
-                    final q = _codexSearchQuery.toLowerCase();
-                    return e.title.toLowerCase().contains(q) ||
-                        e.subtitle.toLowerCase().contains(q) ||
-                        e.plainText.toLowerCase().contains(q);
-                  }).toList();
-
-                  if (filtered.isEmpty) {
-                    return Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Text(
-                          entries.isEmpty
-                              ? '还没有添加角色或世界观设定。\n返回作品页「故事设定本」即可创建，写正文时随时右滑速查！'
-                              : '没有找到匹配的设定词条',
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ),
-                    );
-                  }
-
-                  return ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-                    itemCount: filtered.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 10),
-                    itemBuilder: (_, i) {
-                      final entry = filtered[i];
-                      final expanded = _expandedQuickPeekEntry?.id == entry.id;
-                      return GestureDetector(
-                        onTap: () => setState(() {
-                          _expandedQuickPeekEntry = expanded ? null : entry;
-                        }),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: surfaceBg.withValues(alpha: 0.7),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: entry.isPinned
-                                  ? WoodTokens.woodBirchLight
-                                  : WoodTokens.dividerFor(skin),
-                            ),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 7,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: WoodTokens.accentTerracottaSoft,
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Text(
-                                      entry.category.label,
-                                      style: const TextStyle(
-                                        fontSize: 10.5,
-                                        color: WoodTokens.accentTerracotta,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      entry.title,
-                                      style: theme.textTheme.titleMedium,
-                                    ),
-                                  ),
-                                  if (entry.isPinned)
-                                    const Icon(
-                                      Icons.push_pin_rounded,
-                                      size: 14,
-                                      color: WoodTokens.woodOakWarm,
-                                    ),
-                                ],
-                              ),
-                              if (entry.subtitle.trim().isNotEmpty) ...[
-                                const SizedBox(height: 4),
-                                Text(entry.subtitle, style: theme.textTheme.bodySmall),
-                              ],
-                              if (entry.attributes.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 5,
-                                  children: entry.attributes.map((a) {
-                                    return Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 3,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: cardBg,
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      child: Text(
-                                        a.key.isEmpty ? a.value : '${a.key}：${a.value}',
-                                        style: theme.textTheme.bodySmall?.copyWith(
-                                          fontSize: 11.5,
-                                        ),
-                                      ),
-                                    );
-                                  }).toList(),
-                                ),
-                              ],
-                              if (entry.plainText.trim().isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Text(
-                                  entry.plainText.trim(),
-                                  maxLines: expanded ? null : 3,
-                                  overflow: expanded
-                                      ? TextOverflow.visible
-                                      : TextOverflow.ellipsis,
-                                  style: theme.textTheme.bodyMedium?.copyWith(
-                                    fontSize: 13,
-                                    height: 1.55,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  );
-                },
-              ),
-            ),
-          ],
         ),
       ),
     );

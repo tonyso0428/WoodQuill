@@ -218,6 +218,104 @@ class WoodQuillRepository {
     return chapter;
   }
 
+  /// Creates a new book populated with batch-imported auto-split chapters in a single transaction.
+  Future<Book> createBookWithImportedChapters({
+    required String title,
+    String authorName = '',
+    String coverColorHex = '#94A8BA',
+    String coverTitleColorHex = '#FAF6F0',
+    required List<({String title, String content})> chapters,
+  }) async {
+    final now = DateTime.now();
+    final bookId = _uuid.v4();
+    final book = Book(
+      id: bookId,
+      title: title.trim().isEmpty ? '未命名故事' : title.trim(),
+      authorName: authorName.trim(),
+      coverColorHex: coverColorHex,
+      coverTitleColorHex: coverTitleColorHex,
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    final db = await _db;
+    await db.transaction((txn) async {
+      await txn.insert('books', book.toDbMap());
+      for (var i = 0; i < chapters.length; i++) {
+        final item = chapters[i];
+        final plain = item.content;
+        final delta = RichDocument.fromPlainText(plain).toDeltaJson();
+        final wc = CjkWordCounter.count(plain);
+        final ch = Chapter(
+          id: _uuid.v4(),
+          bookId: bookId,
+          title: item.title.trim().isEmpty ? '第${i + 1}章' : item.title.trim(),
+          contentDeltaJson: delta,
+          plainText: plain,
+          wordCount: wc,
+          sortOrder: i,
+          createdAt: now,
+          updatedAt: now,
+        );
+        await txn.insert('chapters', ch.toDbMap());
+      }
+      await _recalculateBookWordCount(
+        txn,
+        bookId,
+        touchUpdatedAtMs: now.millisecondsSinceEpoch,
+      );
+    });
+
+    return (await getBookById(bookId))!;
+  }
+
+  /// Appends batch-imported auto-split chapters into an existing book in one transaction.
+  Future<int> importChaptersBatch({
+    required String bookId,
+    String? volumeId,
+    required List<({String title, String content})> chapters,
+  }) async {
+    if (chapters.isEmpty) return 0;
+    final db = await _db;
+    final now = DateTime.now();
+
+    await db.transaction((txn) async {
+      final countRow = await txn.rawQuery(
+        'SELECT COUNT(*) as c FROM chapters WHERE book_id = ? AND is_deleted = 0',
+        [bookId],
+      );
+      var nextOrder = (countRow.first['c'] as num?)?.toInt() ?? 0;
+
+      for (final item in chapters) {
+        final plain = item.content;
+        final delta = RichDocument.fromPlainText(plain).toDeltaJson();
+        final wc = CjkWordCounter.count(plain);
+        final ch = Chapter(
+          id: _uuid.v4(),
+          bookId: bookId,
+          volumeId: volumeId,
+          title: item.title.trim().isEmpty ? '第${nextOrder + 1}章' : item.title.trim(),
+          contentDeltaJson: delta,
+          plainText: plain,
+          wordCount: wc,
+          sortOrder: nextOrder,
+          createdAt: now,
+          updatedAt: now,
+        );
+        await txn.insert('chapters', ch.toDbMap());
+        nextOrder++;
+      }
+
+      await _recalculateBookWordCount(
+        txn,
+        bookId,
+        touchUpdatedAtMs: now.millisecondsSinceEpoch,
+      );
+    });
+
+    return chapters.length;
+  }
+
   /// Atomically saves chapter text, updates book total word count, and records daily net words.
   Future<void> saveChapterContent({
     required String chapterId,
@@ -562,22 +660,26 @@ class WoodQuillRepository {
     return (rows.first['net_words'] as num?)?.toInt() ?? 0;
   }
 
-  Future<List<SearchHit>> globalSearch(String query) async {
+  Future<List<SearchHit>> globalSearch(String query, {String? bookId}) async {
     final q = query.trim();
     if (q.isEmpty) return const [];
     final db = await _db;
     final pattern = '%$q%';
     final hits = <SearchHit>[];
 
+    final chapterWhere = bookId != null
+        ? 'c.is_deleted = 0 AND c.book_id = ? AND (c.title LIKE ? OR c.plain_text LIKE ?)'
+        : 'c.is_deleted = 0 AND b.is_archived = 0 AND (c.title LIKE ? OR c.plain_text LIKE ?)';
+    final chapterArgs = bookId != null ? [bookId, pattern, pattern] : [pattern, pattern];
+
     final chapterRows = await db.rawQuery('''
       SELECT c.id, c.book_id, c.title, c.plain_text, b.title as book_title
       FROM chapters c
       JOIN books b ON b.id = c.book_id
-      WHERE c.is_deleted = 0 AND b.is_archived = 0
-        AND (c.title LIKE ? OR c.plain_text LIKE ?)
-      ORDER BY c.updated_at DESC
-      LIMIT 30
-    ''', [pattern, pattern]);
+      WHERE $chapterWhere
+      ORDER BY c.sort_order ASC, c.updated_at DESC
+      LIMIT 60
+    ''', chapterArgs);
 
     for (final row in chapterRows) {
       final text = row['plain_text'] as String? ?? '';
@@ -593,15 +695,21 @@ class WoodQuillRepository {
       );
     }
 
+    final codexWhere = bookId != null
+        ? 'e.book_id = ? AND (e.title LIKE ? OR e.subtitle LIKE ? OR e.plain_text LIKE ? OR e.attributes_json LIKE ?)'
+        : 'b.is_archived = 0 AND (e.title LIKE ? OR e.subtitle LIKE ? OR e.plain_text LIKE ? OR e.attributes_json LIKE ?)';
+    final codexArgs = bookId != null
+        ? [bookId, pattern, pattern, pattern, pattern]
+        : [pattern, pattern, pattern, pattern];
+
     final codexRows = await db.rawQuery('''
       SELECT e.id, e.book_id, e.title, e.subtitle, e.category, e.plain_text, b.title as book_title
       FROM codex_entries e
       JOIN books b ON b.id = e.book_id
-      WHERE b.is_archived = 0
-        AND (e.title LIKE ? OR e.subtitle LIKE ? OR e.plain_text LIKE ? OR e.attributes_json LIKE ?)
+      WHERE $codexWhere
       ORDER BY e.updated_at DESC
-      LIMIT 30
-    ''', [pattern, pattern, pattern, pattern]);
+      LIMIT 40
+    ''', codexArgs);
 
     for (final row in codexRows) {
       final cat = CodexCategory.fromKey(row['category'] as String?);
@@ -720,5 +828,277 @@ class WoodQuillRepository {
     );
 
     return (await getBookById(book.id))!;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Clipbox (留存匣 / 剪贴簿)
+  // ---------------------------------------------------------------------------
+
+  Future<List<ClipboxItem>> getClipboxItems(
+    String bookId, {
+    String? chapterId,
+  }) async {
+    final db = await _db;
+    final where =
+        chapterId != null ? 'book_id = ? AND chapter_id = ?' : 'book_id = ?';
+    final args = chapterId != null ? [bookId, chapterId] : [bookId];
+    final rows = await db.query(
+      'clipbox_items',
+      where: where,
+      whereArgs: args,
+      orderBy: 'is_pinned DESC, updated_at DESC',
+    );
+    return rows.map(ClipboxItem.fromDbMap).toList();
+  }
+
+  Future<ClipboxItem> createClipboxItem({
+    required String bookId,
+    String? chapterId,
+    required String contentDeltaJson,
+    required String plainText,
+    bool isPinned = false,
+  }) async {
+    final now = DateTime.now();
+    final item = ClipboxItem(
+      id: _uuid.v4(),
+      bookId: bookId,
+      chapterId: chapterId,
+      contentDeltaJson: contentDeltaJson,
+      plainText: plainText,
+      isPinned: isPinned,
+      createdAt: now,
+      updatedAt: now,
+    );
+    final db = await _db;
+    await db.insert('clipbox_items', item.toDbMap());
+    return item;
+  }
+
+  Future<void> updateClipboxItem(ClipboxItem item) async {
+    final db = await _db;
+    await db.update(
+      'clipbox_items',
+      item.copyWith(updatedAt: DateTime.now()).toDbMap(),
+      where: 'id = ?',
+      whereArgs: [item.id],
+    );
+  }
+
+  Future<void> deleteClipboxItem(String id) async {
+    final db = await _db;
+    await db.delete('clipbox_items', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Chapter Parallel Versions (多版本 / 图层分叉)
+  // ---------------------------------------------------------------------------
+
+  Future<List<ChapterVersion>> getChapterVersions(String chapterId) async {
+    final db = await _db;
+    final rows = await db.query(
+      'chapter_versions',
+      where: 'chapter_id = ?',
+      whereArgs: [chapterId],
+      orderBy: 'is_active DESC, sort_order ASC, created_at ASC',
+    );
+    return rows.map(ChapterVersion.fromDbMap).toList();
+  }
+
+  /// Ensures a chapter always has at least its initial main version ("主稿").
+  Future<List<ChapterVersion>> ensureChapterVersions(Chapter chapter) async {
+    final existing = await getChapterVersions(chapter.id);
+    if (existing.isNotEmpty) return existing;
+
+    final now = DateTime.now();
+    final mainVersion = ChapterVersion(
+      id: _uuid.v4(),
+      chapterId: chapter.id,
+      name: '主稿',
+      contentDeltaJson: chapter.contentDeltaJson,
+      plainText: chapter.plainText,
+      wordCount: chapter.wordCount,
+      isActive: true,
+      sortOrder: 0,
+      createdAt: chapter.createdAt,
+      updatedAt: now,
+    );
+    final db = await _db;
+    await db.insert('chapter_versions', mainVersion.toDbMap());
+    return [mainVersion];
+  }
+
+  Future<ChapterVersion> createChapterVersion({
+    required String chapterId,
+    required String name,
+    required String contentDeltaJson,
+    required String plainText,
+    bool includePunctuation = true,
+  }) async {
+    final db = await _db;
+    final countRow = await db.rawQuery(
+      'SELECT COUNT(*) as c FROM chapter_versions WHERE chapter_id = ?',
+      [chapterId],
+    );
+    final nextOrder = (countRow.first['c'] as num?)?.toInt() ?? 0;
+    final now = DateTime.now();
+    final version = ChapterVersion(
+      id: _uuid.v4(),
+      chapterId: chapterId,
+      name: name.trim().isEmpty ? '版本 ${nextOrder + 1}' : name.trim(),
+      contentDeltaJson: contentDeltaJson,
+      plainText: plainText,
+      wordCount: CjkWordCounter.count(
+        plainText,
+        includePunctuation: includePunctuation,
+      ),
+      isActive: nextOrder == 0,
+      sortOrder: nextOrder,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await db.insert('chapter_versions', version.toDbMap());
+    return version;
+  }
+
+  /// Saves edits to a specific chapter version. If it is the active main version,
+  /// also synchronizes `chapters`, book total word count, and daily stats.
+  Future<void> saveChapterVersionContent({
+    required String versionId,
+    required String chapterId,
+    required String bookId,
+    required String chapterTitle,
+    required String contentDeltaJson,
+    required String plainText,
+    required bool isActiveVersion,
+    bool includePunctuation = true,
+  }) async {
+    final db = await _db;
+    final newWc = CjkWordCounter.count(
+      plainText,
+      includePunctuation: includePunctuation,
+    );
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    await db.update(
+      'chapter_versions',
+      {
+        'content_delta_json': contentDeltaJson,
+        'plain_text': plainText,
+        'word_count': newWc,
+        'updated_at': nowMs,
+      },
+      where: 'id = ?',
+      whereArgs: [versionId],
+    );
+
+    if (isActiveVersion) {
+      await saveChapterContent(
+        chapterId: chapterId,
+        bookId: bookId,
+        title: chapterTitle,
+        contentDeltaJson: contentDeltaJson,
+        plainText: plainText,
+        includePunctuation: includePunctuation,
+      );
+    } else {
+      // Still persist chapter title edits cleanly without overwriting main draft body
+      await db.update(
+        'chapters',
+        {
+          'title': chapterTitle.trim().isEmpty ? '未命名章节' : chapterTitle.trim(),
+          'updated_at': nowMs,
+        },
+        where: 'id = ?',
+        whereArgs: [chapterId],
+      );
+    }
+  }
+
+  Future<void> renameChapterVersion(String versionId, String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    final db = await _db;
+    await db.update(
+      'chapter_versions',
+      {
+        'name': trimmed,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'id = ?',
+      whereArgs: [versionId],
+    );
+  }
+
+  /// Promotes [versionId] to be the active main version of [chapterId], syncing
+  /// its content into `chapters` and recalculating the book's total word count.
+  Future<void> setActiveChapterVersion({
+    required String bookId,
+    required String chapterId,
+    required String versionId,
+  }) async {
+    final db = await _db;
+    final rows = await db.query(
+      'chapter_versions',
+      where: 'id = ?',
+      whereArgs: [versionId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return;
+    final target = ChapterVersion.fromDbMap(rows.first);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    await db.transaction((txn) async {
+      await txn.update(
+        'chapter_versions',
+        {'is_active': 0},
+        where: 'chapter_id = ?',
+        whereArgs: [chapterId],
+      );
+      await txn.update(
+        'chapter_versions',
+        {'is_active': 1, 'updated_at': nowMs},
+        where: 'id = ?',
+        whereArgs: [versionId],
+      );
+      await txn.update(
+        'chapters',
+        {
+          'content_delta_json': target.contentDeltaJson,
+          'plain_text': target.plainText,
+          'word_count': target.wordCount,
+          'updated_at': nowMs,
+        },
+        where: 'id = ?',
+        whereArgs: [chapterId],
+      );
+      await _recalculateBookWordCount(txn, bookId, touchUpdatedAtMs: nowMs);
+    });
+  }
+
+  /// Deletes a chapter version (refuses if it is the last remaining version).
+  /// If deleting the active version, automatically promotes the first remaining version.
+  Future<bool> deleteChapterVersion({
+    required String bookId,
+    required String chapterId,
+    required String versionId,
+  }) async {
+    final versions = await getChapterVersions(chapterId);
+    if (versions.length <= 1) return false;
+
+    final target = versions.firstWhere((v) => v.id == versionId);
+    final db = await _db;
+    await db.delete('chapter_versions', where: 'id = ?', whereArgs: [versionId]);
+
+    if (target.isActive) {
+      final remaining = versions.where((v) => v.id != versionId).toList();
+      if (remaining.isNotEmpty) {
+        await setActiveChapterVersion(
+          bookId: bookId,
+          chapterId: chapterId,
+          versionId: remaining.first.id,
+        );
+      }
+    }
+    return true;
   }
 }

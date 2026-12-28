@@ -595,6 +595,139 @@ class WoodQuillRichController extends TextEditingController {
     );
   }
 
+  /// Extracts the currently selected text with all of its exact [RichRunStyle] runs.
+  RichDocument? extractSelectedDocument() {
+    final sel = selection;
+    if (!sel.isValid || sel.isCollapsed) return null;
+    final start = sel.start.clamp(0, text.length);
+    final end = sel.end.clamp(0, text.length);
+    if (start >= end) return null;
+
+    final out = <RichTextRun>[];
+    var cursor = 0;
+    for (final run in _runs) {
+      final runStart = cursor;
+      final runEnd = cursor + run.text.length;
+      cursor = runEnd;
+      if (runEnd <= start || runStart >= end) continue;
+      final segStart = (start - runStart).clamp(0, run.text.length);
+      final segEnd = (end - runStart).clamp(0, run.text.length);
+      if (segEnd > segStart) {
+        out.add(
+          RichTextRun(
+            text: run.text.substring(segStart, segEnd),
+            style: run.style,
+          ),
+        );
+      }
+    }
+    return RichDocument(out);
+  }
+
+  /// Removes the currently selected range cleanly (used for Cut-to-Clipbox).
+  void deleteSelection() {
+    final sel = selection;
+    if (!sel.isValid || sel.isCollapsed) return;
+    final start = sel.start.clamp(0, text.length);
+    final end = sel.end.clamp(0, text.length);
+    if (start >= end) return;
+    final newText = text.replaceRange(start, end, '');
+    value = TextEditingValue(
+      text: newText,
+      selection: TextSelection.collapsed(offset: start),
+    );
+  }
+
+  /// Inserts a [RichDocument] (e.g. from Clipbox) at the current cursor preserving styles.
+  void insertRichDocumentAtCursor(RichDocument doc) {
+    if (doc.runs.isEmpty) return;
+    final sel = selection.isValid
+        ? selection
+        : TextSelection.collapsed(offset: text.length);
+    final start = sel.start.clamp(0, text.length);
+    final end = sel.end.clamp(0, text.length);
+
+    final updated = <RichTextRun>[];
+    var cursor = 0;
+    var inserted = false;
+
+    for (final run in _runs) {
+      final runStart = cursor;
+      final runEnd = cursor + run.text.length;
+      cursor = runEnd;
+
+      if (runEnd <= start) {
+        updated.add(run);
+        continue;
+      }
+      if (runStart >= end) {
+        if (!inserted) {
+          updated.addAll(doc.runs);
+          inserted = true;
+        }
+        updated.add(run);
+        continue;
+      }
+
+      if (runStart < start) {
+        updated.add(
+          RichTextRun(
+            text: run.text.substring(0, start - runStart),
+            style: run.style,
+          ),
+        );
+      }
+      if (!inserted) {
+        updated.addAll(doc.runs);
+        inserted = true;
+      }
+      if (runEnd > end) {
+        updated.add(
+          RichTextRun(
+            text: run.text.substring(end - runStart),
+            style: run.style,
+          ),
+        );
+      }
+    }
+    if (!inserted) {
+      updated.addAll(doc.runs);
+    }
+
+    final coalesced = RichDocument.coalesce(updated);
+    final nextText = coalesced.map((e) => e.text).join();
+    final insertedLen = doc.plainText.length;
+
+    _internalUpdate = true;
+    _runs = coalesced;
+    _syncedText = nextText;
+    value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(
+        offset: (start + insertedLen).clamp(0, nextText.length),
+      ),
+    );
+    _pushHistorySnapshot();
+    _internalUpdate = false;
+    notifyListeners();
+  }
+
+  /// Replaces the entire rich document while pushing onto Undo history (for Paragraph Reorder).
+  void replaceDocumentWithHistory(RichDocument doc) {
+    final coalesced = RichDocument.coalesce(doc.runs);
+    final nextText = coalesced.map((e) => e.text).join();
+    _internalUpdate = true;
+    _runs = coalesced;
+    _syncedText = nextText;
+    value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: nextText.length),
+    );
+    _pushHistorySnapshot();
+    _internalUpdate = false;
+    notifyListeners();
+  }
+
   /// Formats all non-empty paragraphs with standard Chinese 2 full-width spaces (　　)
   /// and collapses excessive blank lines while preserving inline rich styles.
   void autoFormatChineseParagraphs() {

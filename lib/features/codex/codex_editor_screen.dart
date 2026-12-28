@@ -273,27 +273,24 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
                       controller: _titleCtrl,
                       decoration: InputDecoration(
                         labelText: '${_category.label}名称',
-                        hintText: _category.hint,
                       ),
                     ),
                     const SizedBox(height: 12),
                     TextField(
                       controller: _subtitleCtrl,
                       decoration: const InputDecoration(
-                        labelText: '一句话定位 / 摘要（可选）',
-                        hintText: '例如：23岁 · 独立插画师 · 慢热温柔',
+                        labelText: '简述',
                       ),
                     ),
                     const SizedBox(height: 18),
-                    // Lightweight structured pill attributes
                     Row(
                       children: [
-                        Text('关键属性标签（可选）', style: theme.textTheme.titleMedium),
+                        Text('属性', style: theme.textTheme.titleMedium),
                         const Spacer(),
                         TextButton.icon(
                           onPressed: () => _addOrEditAttribute(),
                           icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text('自定义属性'),
+                          label: const Text('添加'),
                         ),
                       ],
                     ),
@@ -335,8 +332,7 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
                       ),
                     ],
                     const SizedBox(height: 20),
-                    Text('详细设定与备注（支持粗体与多色标重点）',
-                        style: theme.textTheme.titleMedium),
+                    Text('详情', style: theme.textTheme.titleMedium),
                     const SizedBox(height: 8),
                     Container(
                       padding: const EdgeInsets.all(14),
@@ -356,7 +352,7 @@ class _CodexEditorScreenState extends ConsumerState<CodexEditorScreen> {
                           color: WoodTokens.inkFor(skin),
                         ),
                         decoration: const InputDecoration(
-                          hintText: '自由记录人物经历、外貌细节、背景脉络或伏笔线索…',
+                          hintText: '输入详细内容…',
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
                           focusedBorder: InputBorder.none,

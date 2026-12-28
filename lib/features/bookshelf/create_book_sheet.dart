@@ -183,16 +183,14 @@ class _CreateBookSheetState extends State<_CreateBookSheet> {
               autofocus: !isEdit,
               onChanged: (_) => setState(() {}),
               decoration: const InputDecoration(
-                labelText: '作品名称',
-                hintText: '例如：雨夜便利店 / 海边邮局的信',
+                labelText: '书名',
               ),
             ),
             const SizedBox(height: 12),
             TextField(
               controller: _authorCtrl,
               decoration: const InputDecoration(
-                labelText: '作者署名（可选）',
-                hintText: '你的笔名',
+                labelText: '作者',
               ),
             ),
             const SizedBox(height: 12),
@@ -200,12 +198,11 @@ class _CreateBookSheetState extends State<_CreateBookSheet> {
               controller: _synopsisCtrl,
               maxLines: 2,
               decoration: const InputDecoration(
-                labelText: '一句话简介（可选）',
-                hintText: '记录这个故事最打动你的灵感轮廓…',
+                labelText: '简介',
               ),
             ),
             const SizedBox(height: 14),
-            Text('作品状态', style: theme.textTheme.bodySmall),
+            Text('状态', style: theme.textTheme.bodySmall),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -222,12 +219,12 @@ class _CreateBookSheetState extends State<_CreateBookSheet> {
             const SizedBox(height: 14),
             Row(
               children: [
-                Text('初始纯色封面', style: theme.textTheme.bodySmall),
+                Text('封面底色', style: theme.textTheme.bodySmall),
                 const Spacer(),
                 TextButton.icon(
                   onPressed: _pickCustomColor,
                   icon: const Icon(Icons.colorize_rounded, size: 16),
-                  label: const Text('自由取色'),
+                  label: const Text('自定义'),
                 ),
               ],
             ),
@@ -275,7 +272,7 @@ class _CreateBookSheetState extends State<_CreateBookSheet> {
                 value: _openCoverCanvasAfter,
                 activeColor: WoodTokens.accentTerracotta,
                 title: Text(
-                  '创建后立即进入「封面自由画布」上传封面或自由拼贴图片',
+                  '创建后编辑封面图片',
                   style: theme.textTheme.bodySmall,
                 ),
                 onChanged: (v) =>
@@ -295,7 +292,7 @@ class _CreateBookSheetState extends State<_CreateBookSheet> {
                   ),
                 ),
                 onPressed: _submit,
-                child: Text(isEdit ? '保存修改' : '放到书架上'),
+                child: Text(isEdit ? '保存' : '创建'),
               ),
             ),
           ],

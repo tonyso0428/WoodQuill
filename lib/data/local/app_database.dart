@@ -8,7 +8,7 @@ class AppDatabase {
 
   static final AppDatabase instance = AppDatabase._();
 
-  static const int schemaVersion = 1;
+  static const int schemaVersion = 2;
   static const String dbFileName = 'woodquill.db';
 
   Database? _db;
@@ -41,6 +41,11 @@ class AppDatabase {
       },
       onCreate: (db, version) async {
         await _createSchema(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _createV2Tables(db);
+        }
       },
     );
     return _db!;
@@ -166,6 +171,49 @@ class AppDatabase {
     );
     await db.execute(
       'CREATE INDEX idx_snapshots_chapter ON chapter_snapshots(chapter_id, created_at DESC);',
+    );
+
+    await _createV2Tables(db);
+  }
+
+  Future<void> _createV2Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS clipbox_items (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        chapter_id TEXT,
+        content_delta_json TEXT NOT NULL,
+        plain_text TEXT NOT NULL DEFAULT '',
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+        FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE SET NULL
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS chapter_versions (
+        id TEXT PRIMARY KEY,
+        chapter_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        content_delta_json TEXT NOT NULL,
+        plain_text TEXT NOT NULL DEFAULT '',
+        word_count INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_clipbox_book_ch ON clipbox_items(book_id, chapter_id, is_pinned DESC, updated_at DESC);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_versions_chapter ON chapter_versions(chapter_id, sort_order ASC);',
     );
   }
 }

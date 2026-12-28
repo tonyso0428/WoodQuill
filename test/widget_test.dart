@@ -9,11 +9,14 @@ import 'package:woodquill/core/theme/wood_tokens.dart';
 import 'package:woodquill/core/utils/cjk_word_counter.dart';
 import 'package:woodquill/data/local/app_database.dart';
 import 'package:woodquill/data/repositories/woodquill_repository.dart';
+import 'package:woodquill/domain/diff/text_diff_engine.dart';
 import 'package:woodquill/domain/export/docx_exporter.dart';
 import 'package:woodquill/domain/export/export_models.dart';
 import 'package:woodquill/domain/export/pdf_exporter.dart';
 import 'package:woodquill/domain/export/txt_exporter.dart';
+import 'package:woodquill/domain/import/chapter_splitter_service.dart';
 import 'package:woodquill/domain/models/entities.dart';
+import 'package:woodquill/domain/models/paragraph_block.dart';
 import 'package:woodquill/domain/models/rich_text_models.dart';
 
 void main() {
@@ -302,6 +305,243 @@ void main() {
       );
       final snaps = await repo.getSnapshots(chapters.first.id);
       expect(snaps.length, 1);
+
+      // Batch import auto-split chapters & book-scoped search
+      final importedBook = await repo.createBookWithImportedChapters(
+        title: '长篇测试小说',
+        chapters: const [
+          (title: '第一章 雨夜', content: '风声穿过长街。'),
+          (title: '第二章 晴天', content: '咖啡馆门前放着黑胶唱片。'),
+        ],
+      );
+      final importedChs = await repo.getChapters(importedBook.id);
+      expect(importedChs.length, 2);
+      final scopedHits = await repo.globalSearch('唱片', bookId: importedBook.id);
+      expect(scopedHits.length, 1);
+      expect(scopedHits.first.bookId, importedBook.id);
+
+      await AppDatabase.instance.close();
+      await tempDir.delete(recursive: true);
+    });
+  });
+
+  group('ChapterSplitterService (Auto Chapter Splitting)', () {
+    test('detects Chinese chapter headings with preface accurately', () {
+      const longNovel = '''
+这是写在最前面的简短引文。
+
+第一章 雨停之后
+街角的木门轻轻推开，风铃作响。
+
+第二章 旧信封
+柜台后面摆着一排泛黄的信封。
+
+尾声
+海风吹过邮局的窗台。
+''';
+      final drafts = ChapterSplitterService.split(
+        longNovel,
+        mode: SplitMode.smartHeading,
+      );
+      expect(drafts.length, 4);
+      expect(drafts[0].title, '楔子 / 前言');
+      expect(drafts[1].title, '第一章 雨停之后');
+      expect(drafts[2].title, '第二章 旧信封');
+      expect(drafts[3].title, '尾声');
+      expect(drafts[1].content, contains('风铃作响'));
+    });
+
+    test('splits by fixed word count on paragraph boundaries and by custom delimiter', () {
+      final para = List.filled(40, '窗外下着细密的春雨。').join();
+      final longPlain = '$para\n\n$para\n\n$para';
+      final byWords = ChapterSplitterService.split(
+        longPlain,
+        mode: SplitMode.fixedWordCount,
+        wordsPerChapter: 500,
+      );
+      expect(byWords.length, 3);
+      expect(byWords.first.title, '第1章');
+
+      const delimited = '第一段标题\n内容A\n###\n第二段标题\n内容B';
+      final byDelim = ChapterSplitterService.split(
+        delimited,
+        mode: SplitMode.customDelimiter,
+        customDelimiter: '###',
+      );
+      expect(byDelim.length, 2);
+      expect(byDelim[0].title, '第一段标题');
+      expect(byDelim[1].content, '内容B');
+    });
+
+    test('extracts text from generated DOCX archive and splits chapters cleanly', () {
+      final now = DateTime(2026, 12, 28);
+      final book = Book(id: 'x', title: '长文', createdAt: now, updatedAt: now);
+      final payload = BookExportPayload(
+        book: book,
+        volumes: const [],
+        chapters: [
+          Chapter(
+            id: 'c1',
+            bookId: 'x',
+            title: '第一章 初遇',
+            contentDeltaJson: RichDocument.fromPlainText('海风轻轻吹过。').toDeltaJson(),
+            plainText: '海风轻轻吹过。',
+            createdAt: now,
+            updatedAt: now,
+          ),
+          Chapter(
+            id: 'c2',
+            bookId: 'x',
+            title: '第二章 告别',
+            contentDeltaJson: RichDocument.fromPlainText('电车缓缓驶离站台。').toDeltaJson(),
+            plainText: '电车缓缓驶离站台。',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        ],
+        codexEntries: const [],
+        options: const ExportOptions(
+          format: ExportFormat.docx,
+          includeCoverAndSynopsis: false,
+          includeCodex: false,
+        ),
+      );
+      final docxBytes = DocxOoxmlExporter.exportBytes(payload);
+      final extracted =
+          ChapterSplitterService.extractPlainTextFromFileBytes(docxBytes, 'novel.docx');
+      final splitDrafts = ChapterSplitterService.split(extracted);
+      expect(splitDrafts.length, 2);
+      expect(splitDrafts[0].title, '第一章 初遇');
+      expect(splitDrafts[1].title, '第二章 告别');
+    });
+  });
+
+  group('v1.2 Craft Features (Paragraph Reorder, Diff, Clipbox, Versions)', () {
+    test('ParagraphBlockConverter losslessly reorders rich-text paragraphs', () {
+      final doc = RichDocument(const [
+        RichTextRun(text: '第一段开场。\n\n'),
+        RichTextRun(
+          text: '第二段重点',
+          style: RichRunStyle(bold: true, colorHex: '#C96F53', fontSizePt: 18),
+        ),
+        RichTextRun(text: '描写。\n\n第三段对话。'),
+      ]);
+
+      final blocks = ParagraphBlockConverter.slice(doc);
+      expect(blocks.length, 3);
+
+      // Drag paragraph 2 (index 1) below paragraph 3 (index 2)
+      final moved = blocks.removeAt(1);
+      blocks.insert(2, moved);
+
+      final reassembled = ParagraphBlockConverter.reassemble(blocks);
+      expect(reassembled.plainText, '第一段开场。\n\n第三段对话。\n\n第二段重点描写。');
+      final styledRun = reassembled.runs.firstWhere((r) => r.text == '第二段重点');
+      expect(styledRun.style.bold, isTrue);
+      expect(styledRun.style.colorHex, '#C96F53');
+      expect(styledRun.style.fontSizePt, 18);
+    });
+
+    test('TextDiffEngine computes paragraph and inline character diffs accurately', () {
+      const v1 = '雨停了。\n\n她推开旧木门走了进去。\n\n旧段落。';
+      const v2 = '雨停了。\n\n她轻轻推开咖啡馆木门走了进去。\n\n全新的结尾。';
+
+      final diff = TextDiffEngine.compare(v1, v2);
+      expect(diff.blocks.length, 3);
+      expect(diff.blocks[0].kind, ParagraphDiffKind.equal);
+      expect(diff.blocks[1].kind, ParagraphDiffKind.modified);
+      expect(diff.addedChars, greaterThan(0));
+      expect(diff.removedChars, greaterThan(0));
+      expect(
+        diff.blocks[1].segments.any(
+          (s) => s.kind == DiffSegmentKind.added && s.text.contains('轻轻'),
+        ),
+        isTrue,
+      );
+    });
+
+    test('Clipbox & Parallel ChapterVersions persist and sync active main draft cleanly', () async {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final tempDir = await Directory.systemTemp.createTemp('woodquill_v2_test_');
+      await AppDatabase.instance.configureForTest('${tempDir.path}/v2.db');
+      final repo = WoodQuillRepository(database: AppDatabase.instance);
+
+      final book = await repo.createBook(title: '平行分支测试');
+      final ch = (await repo.getChapters(book.id)).first;
+
+      // Clipbox: chapter-scoped + book-wide
+      final clip1 = await repo.createClipboxItem(
+        bookId: book.id,
+        chapterId: ch.id,
+        contentDeltaJson: RichDocument.fromPlainText('备用好句一').toDeltaJson(),
+        plainText: '备用好句一',
+      );
+      await repo.createClipboxItem(
+        bookId: book.id,
+        chapterId: null,
+        contentDeltaJson: RichDocument.fromPlainText('全书通用伏笔').toDeltaJson(),
+        plainText: '全书通用伏笔',
+      );
+      expect((await repo.getClipboxItems(book.id, chapterId: ch.id)).length, 1);
+      expect((await repo.getClipboxItems(book.id)).length, 2);
+
+      await repo.updateClipboxItem(clip1.copyWith(plainText: '修改后的好句'));
+      expect(
+        (await repo.getClipboxItems(book.id, chapterId: ch.id)).first.plainText,
+        '修改后的好句',
+      );
+
+      // Parallel Versions: ensure main -> fork branch -> edit branch without changing main -> promote branch
+      final initialVersions = await repo.ensureChapterVersions(ch);
+      expect(initialVersions.length, 1);
+      expect(initialVersions.first.isActive, isTrue);
+
+      await repo.saveChapterVersionContent(
+        versionId: initialVersions.first.id,
+        chapterId: ch.id,
+        bookId: book.id,
+        chapterTitle: ch.title,
+        contentDeltaJson: RichDocument.fromPlainText('主稿内容').toDeltaJson(),
+        plainText: '主稿内容',
+        isActiveVersion: true,
+      );
+
+      final branchB = await repo.createChapterVersion(
+        chapterId: ch.id,
+        name: '结局 B',
+        contentDeltaJson: RichDocument.fromPlainText('主稿内容').toDeltaJson(),
+        plainText: '主稿内容',
+      );
+      await repo.saveChapterVersionContent(
+        versionId: branchB.id,
+        chapterId: ch.id,
+        bookId: book.id,
+        chapterTitle: ch.title,
+        contentDeltaJson: RichDocument.fromPlainText('完全不同的分支剧情内容测试').toDeltaJson(),
+        plainText: '完全不同的分支剧情内容测试',
+        isActiveVersion: false,
+      );
+
+      // Main chapter word count stays at 4 ("主稿内容") until branch B is promoted
+      expect((await repo.getBookById(book.id))!.totalWordCount, 4);
+
+      // Promote branch B to Main
+      await repo.setActiveChapterVersion(
+        bookId: book.id,
+        chapterId: ch.id,
+        versionId: branchB.id,
+      );
+      expect((await repo.getBookById(book.id))!.totalWordCount, 13);
+
+      // Delete old branch A safely
+      final deleted = await repo.deleteChapterVersion(
+        bookId: book.id,
+        chapterId: ch.id,
+        versionId: initialVersions.first.id,
+      );
+      expect(deleted, isTrue);
+      expect((await repo.getChapterVersions(ch.id)).length, 1);
 
       await AppDatabase.instance.close();
       await tempDir.delete(recursive: true);

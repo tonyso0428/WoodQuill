@@ -637,3 +637,158 @@ class SearchHit {
   final String snippet;
   final String? categoryLabel;
 }
+
+@immutable
+class ClipboxItem {
+  const ClipboxItem({
+    required this.id,
+    required this.bookId,
+    this.chapterId,
+    required this.contentDeltaJson,
+    required this.plainText,
+    this.isPinned = false,
+    this.sortOrder = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String bookId;
+  final String? chapterId;
+  final String contentDeltaJson;
+  final String plainText;
+  final bool isPinned;
+  final int sortOrder;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  ClipboxItem copyWith({
+    String? chapterId,
+    bool clearChapterId = false,
+    String? contentDeltaJson,
+    String? plainText,
+    bool? isPinned,
+    int? sortOrder,
+    DateTime? updatedAt,
+  }) =>
+      ClipboxItem(
+        id: id,
+        bookId: bookId,
+        chapterId: clearChapterId ? null : (chapterId ?? this.chapterId),
+        contentDeltaJson: contentDeltaJson ?? this.contentDeltaJson,
+        plainText: plainText ?? this.plainText,
+        isPinned: isPinned ?? this.isPinned,
+        sortOrder: sortOrder ?? this.sortOrder,
+        createdAt: createdAt,
+        updatedAt: updatedAt ?? this.updatedAt,
+      );
+
+  Map<String, dynamic> toDbMap() => {
+        'id': id,
+        'book_id': bookId,
+        'chapter_id': chapterId,
+        'content_delta_json': contentDeltaJson,
+        'plain_text': plainText,
+        'is_pinned': isPinned ? 1 : 0,
+        'sort_order': sortOrder,
+        'created_at': createdAt.millisecondsSinceEpoch,
+        'updated_at': updatedAt.millisecondsSinceEpoch,
+      };
+
+  factory ClipboxItem.fromDbMap(Map<String, dynamic> map) => ClipboxItem(
+        id: map['id'] as String,
+        bookId: map['book_id'] as String,
+        chapterId: map['chapter_id'] as String?,
+        contentDeltaJson:
+            map['content_delta_json'] as String? ?? '[{"insert":"\\n"}]',
+        plainText: map['plain_text'] as String? ?? '',
+        isPinned: (map['is_pinned'] as int? ?? 0) == 1,
+        sortOrder: (map['sort_order'] as num?)?.toInt() ?? 0,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(
+          (map['created_at'] as num?)?.toInt() ?? 0,
+        ),
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(
+          (map['updated_at'] as num?)?.toInt() ?? 0,
+        ),
+      );
+}
+
+@immutable
+class ChapterVersion {
+  const ChapterVersion({
+    required this.id,
+    required this.chapterId,
+    required this.name,
+    required this.contentDeltaJson,
+    required this.plainText,
+    this.wordCount = 0,
+    this.isActive = false,
+    this.sortOrder = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String chapterId;
+  final String name;
+  final String contentDeltaJson;
+  final String plainText;
+  final int wordCount;
+  final bool isActive;
+  final int sortOrder;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  ChapterVersion copyWith({
+    String? name,
+    String? contentDeltaJson,
+    String? plainText,
+    int? wordCount,
+    bool? isActive,
+    int? sortOrder,
+    DateTime? updatedAt,
+  }) =>
+      ChapterVersion(
+        id: id,
+        chapterId: chapterId,
+        name: name ?? this.name,
+        contentDeltaJson: contentDeltaJson ?? this.contentDeltaJson,
+        plainText: plainText ?? this.plainText,
+        wordCount: wordCount ?? this.wordCount,
+        isActive: isActive ?? this.isActive,
+        sortOrder: sortOrder ?? this.sortOrder,
+        createdAt: createdAt,
+        updatedAt: updatedAt ?? this.updatedAt,
+      );
+
+  Map<String, dynamic> toDbMap() => {
+        'id': id,
+        'chapter_id': chapterId,
+        'name': name,
+        'content_delta_json': contentDeltaJson,
+        'plain_text': plainText,
+        'word_count': wordCount,
+        'is_active': isActive ? 1 : 0,
+        'sort_order': sortOrder,
+        'created_at': createdAt.millisecondsSinceEpoch,
+        'updated_at': updatedAt.millisecondsSinceEpoch,
+      };
+
+  factory ChapterVersion.fromDbMap(Map<String, dynamic> map) => ChapterVersion(
+        id: map['id'] as String,
+        chapterId: map['chapter_id'] as String,
+        name: map['name'] as String? ?? '版本',
+        contentDeltaJson:
+            map['content_delta_json'] as String? ?? '[{"insert":"\\n"}]',
+        plainText: map['plain_text'] as String? ?? '',
+        wordCount: (map['word_count'] as num?)?.toInt() ?? 0,
+        isActive: (map['is_active'] as int? ?? 0) == 1,
+        sortOrder: (map['sort_order'] as num?)?.toInt() ?? 0,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(
+          (map['created_at'] as num?)?.toInt() ?? 0,
+        ),
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(
+          (map['updated_at'] as num?)?.toInt() ?? 0,
+        ),
+      );
+}

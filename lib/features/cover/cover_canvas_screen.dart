@@ -258,7 +258,7 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
-          title: const Text('封面自由画布'),
+          title: const Text('编辑封面'),
           actions: [
             Padding(
               padding: const EdgeInsets.only(right: 12),
@@ -676,7 +676,7 @@ class _CoverCanvasScreenState extends ConsumerState<CoverCanvasScreen> {
         children: [
           Row(
             children: [
-              Text('已选中图片图层（支持双指缩放旋转）', style: theme.textTheme.bodySmall),
+              Text('图片图层', style: theme.textTheme.bodySmall),
               const Spacer(),
               IconButton(
                 tooltip: '置顶图层',

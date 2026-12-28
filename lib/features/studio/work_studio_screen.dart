@@ -12,6 +12,8 @@ import '../codex/codex_editor_screen.dart';
 import '../cover/book_cover_view.dart';
 import '../cover/cover_canvas_screen.dart';
 import '../editor/paper_editor_screen.dart';
+import '../import/import_split_screen.dart';
+import '../search/global_search_screen.dart';
 
 class WorkStudioScreen extends ConsumerStatefulWidget {
   const WorkStudioScreen({
@@ -32,7 +34,6 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
   late TabController _tabController;
   CodexCategory? _selectedCodexFilter;
 
-  // Export Hub state
   ExportFormat _exportFormat = ExportFormat.docx;
   bool _includeCover = true;
   bool _includeCodex = true;
@@ -107,19 +108,18 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                 controller: titleCtrl,
                 autofocus: true,
                 decoration: const InputDecoration(
-                  labelText: '章节名称',
-                  hintText: '例如：第二章 · 街角旧书店',
+                  labelText: '章节名',
                 ),
               ),
               if (volumes.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String?>(
                   initialValue: chosenVolumeId,
-                  decoration: const InputDecoration(labelText: '所属分卷（可选）'),
+                  decoration: const InputDecoration(labelText: '分卷'),
                   items: [
                     const DropdownMenuItem<String?>(
                       value: null,
-                      child: Text('不归属分卷'),
+                      child: Text('无分卷'),
                     ),
                     ...volumes.map(
                       (v) => DropdownMenuItem<String?>(
@@ -143,7 +143,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                 backgroundColor: WoodTokens.accentTerracotta,
               ),
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('创建并开始写作'),
+              child: const Text('创建'),
             ),
           ],
         ),
@@ -172,31 +172,26 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
   }
 
   Future<void> _createVolumeDialog(Book book, int existingCount) async {
-    final titleCtrl = TextEditingController(text: 'Part ${existingCount + 1}');
+    final titleCtrl = TextEditingController(text: '第${existingCount + 1}卷');
     final summaryCtrl = TextEditingController();
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('新建分卷 / 分部'),
+        title: const Text('新建分卷'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(
               controller: titleCtrl,
               autofocus: true,
-              decoration: const InputDecoration(
-                labelText: '卷名',
-                hintText: '例如：Part 1 · 梅雨季的来信',
-              ),
+              decoration: const InputDecoration(labelText: '卷名'),
             ),
             const SizedBox(height: 12),
             TextField(
               controller: summaryCtrl,
               maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: '本卷摘要（可选）',
-              ),
+              decoration: const InputDecoration(labelText: '简介'),
             ),
           ],
         ),
@@ -245,13 +240,13 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('木匣回收站（已删章节）', style: theme.textTheme.titleLarge),
+              Text('回收站', style: theme.textTheme.titleLarge),
               const SizedBox(height: 12),
               if (deletedChapters.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 28),
                   child: Center(
-                    child: Text('回收站空空如也', style: theme.textTheme.bodySmall),
+                    child: Text('暂无已删章节', style: theme.textTheme.bodySmall),
                   ),
                 )
               else
@@ -291,7 +286,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                                 triggerDataRefresh(ref);
                                 if (ctx.mounted) Navigator.pop(ctx);
                               },
-                              child: const Text('彻底删除'),
+                              child: const Text('删除'),
                             ),
                           ],
                         ),
@@ -349,19 +344,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.check_circle_rounded,
-                      color: WoodTokens.statusMatcha,
-                      size: 26,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text('文件已生成完毕', style: theme.textTheme.titleLarge),
-                    ),
-                  ],
-                ),
+                Text('导出完成', style: theme.textTheme.titleLarge),
                 const SizedBox(height: 10),
                 Container(
                   width: double.infinity,
@@ -379,7 +362,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '格式：${_exportFormat.label} · 大小：$sizeKb KB',
+                        '$sizeKb KB',
                         style: theme.textTheme.bodySmall,
                       ),
                     ],
@@ -402,7 +385,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                           if (ctx.mounted) Navigator.pop(ctx);
                           if (mounted && savedPath != null) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('已保存至手机本地目录')),
+                              const SnackBar(content: Text('已保存')),
                             );
                           }
                         },
@@ -426,7 +409,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                           await ExportOrchestrator.shareExportedFile(result);
                         },
                         icon: const Icon(Icons.share_rounded, size: 19),
-                        label: const Text('分享 / 发送'),
+                        label: const Text('分享'),
                       ),
                     ),
                   ],
@@ -487,12 +470,27 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
               title: Text(book.title),
               actions: [
                 IconButton(
-                  tooltip: '自定义封面画布',
+                  tooltip: '搜索本书',
+                  icon: const Icon(Icons.search_rounded),
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => GlobalSearchScreen(
+                          bookId: book.id,
+                          bookTitle: book.title,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                IconButton(
+                  tooltip: '编辑封面',
                   icon: const Icon(Icons.palette_outlined),
                   onPressed: () => _openCoverCanvas(book),
                 ),
                 IconButton(
-                  tooltip: '编辑作品信息',
+                  tooltip: '作品信息',
                   icon: const Icon(Icons.edit_outlined),
                   onPressed: () => _editBookInfo(book),
                 ),
@@ -500,7 +498,6 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
             ),
             body: Column(
               children: [
-                // Cozy Book Header Summary Card
                 Padding(
                   padding: const EdgeInsets.fromLTRB(18, 4, 18, 12),
                   child: Container(
@@ -517,30 +514,10 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                           onTap: () => _openCoverCanvas(book),
                           child: SizedBox(
                             width: 68,
-                            child: Stack(
-                              children: [
-                                BookCoverView(
-                                  book: book,
-                                  borderRadius: 8,
-                                  elevation: 3,
-                                ),
-                                Positioned(
-                                  right: 3,
-                                  bottom: 3,
-                                  child: Container(
-                                    padding: const EdgeInsets.all(3),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black.withValues(alpha: 0.48),
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: const Icon(
-                                      Icons.brush_rounded,
-                                      size: 11,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                            child: BookCoverView(
+                              book: book,
+                              borderRadius: 8,
+                              elevation: 3,
                             ),
                           ),
                         ),
@@ -602,7 +579,6 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                   ),
                 ),
 
-                // Rounded Segmented Tab Bar
                 Container(
                   margin: const EdgeInsets.symmetric(horizontal: 18),
                   padding: const EdgeInsets.all(4),
@@ -632,15 +608,14 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                       fontWeight: FontWeight.w700,
                     ),
                     tabs: const [
-                      Tab(height: 36, text: '故事章节'),
-                      Tab(height: 36, text: '设定本'),
-                      Tab(height: 36, text: '汇出工坊'),
+                      Tab(height: 36, text: '章节'),
+                      Tab(height: 36, text: '设定'),
+                      Tab(height: 36, text: '导出'),
                     ],
                   ),
                 ),
                 const SizedBox(height: 10),
 
-                // Tab Views
                 Expanded(
                   child: TabBarView(
                     controller: _tabController,
@@ -678,32 +653,49 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                 style: FilledButton.styleFrom(
                   backgroundColor: WoodTokens.accentTerracotta,
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),
                   ),
                 ),
                 onPressed: () =>
                     _createChapterDialog(book, volumes, chapters.length),
-                icon: const Icon(Icons.add_rounded, size: 18),
-                label: const Text('新建章节'),
+                icon: const Icon(Icons.add_rounded, size: 17),
+                label: const Text('新章节'),
               ),
               const SizedBox(width: 8),
-              OutlinedButton.icon(
+              OutlinedButton(
                 style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => ImportSplitScreen(targetBook: book),
+                    ),
+                  );
+                },
+                child: const Text('导入分章'),
+              ),
+              const SizedBox(width: 6),
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),
                   ),
                 ),
                 onPressed: () => _createVolumeDialog(book, volumes.length),
-                icon: const Icon(Icons.folder_outlined, size: 17),
-                label: const Text('新建分卷'),
+                child: const Text('分卷'),
               ),
               const Spacer(),
               IconButton(
                 tooltip: '回收站',
-                icon: const Icon(Icons.delete_sweep_outlined, size: 21),
+                icon: const Icon(Icons.delete_sweep_outlined, size: 20),
                 onPressed: () => _openTrashSheet(book),
               ),
             ],
@@ -713,10 +705,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
         Expanded(
           child: chapters.isEmpty
               ? Center(
-                  child: Text(
-                    '还没有章节，点击「新建章节」开始动笔吧',
-                    style: theme.textTheme.bodySmall,
-                  ),
+                  child: Text('暂无章节', style: theme.textTheme.bodySmall),
                 )
               : ReorderableListView.builder(
                   padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
@@ -797,7 +786,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                               triggerDataRefresh(ref);
                               if (mounted) {
                                 ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('已移入章节回收站')),
+                                  const SnackBar(content: Text('已移入回收站')),
                                 );
                               }
                             } else if (act == 'toggle_done') {
@@ -810,11 +799,11 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                           itemBuilder: (_) => [
                             PopupMenuItem(
                               value: 'toggle_done',
-                              child: Text(ch.isCompleted ? '改回草稿' : '标记已完稿'),
+                              child: Text(ch.isCompleted ? '改回草稿' : '标记完稿'),
                             ),
                             const PopupMenuItem(
                               value: 'trash',
-                              child: Text('移入回收站'),
+                              child: Text('删除'),
                             ),
                           ],
                         ),
@@ -906,14 +895,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
         Expanded(
           child: filtered.isEmpty
               ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(28),
-                    child: Text(
-                      '这里用来收纳故事的「人物、背景、场景、道具与大纲」\n写正文时右滑即可随时翻阅这些设定卡片！',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ),
+                  child: Text('暂无设定', style: theme.textTheme.bodySmall),
                 )
               : ListView.separated(
                   padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
@@ -1048,53 +1030,50 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('1. 选择导出格式', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 10),
-          for (final fmt in ExportFormat.values)
-            GestureDetector(
-              onTap: () => setState(() => _exportFormat = fmt),
-              child: Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: cardColor,
-                  borderRadius: BorderRadius.circular(15),
-                  border: Border.all(
-                    color: _exportFormat == fmt
-                        ? WoodTokens.accentTerracotta
-                        : borderColor,
-                    width: _exportFormat == fmt ? 1.8 : 1,
+          Text('格式', style: theme.textTheme.bodySmall),
+          const SizedBox(height: 8),
+          Row(
+            children: ExportFormat.values.map((fmt) {
+              final selected = _exportFormat == fmt;
+              return Expanded(
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    right: fmt == ExportFormat.txt ? 0 : 8,
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      _exportFormat == fmt
-                          ? Icons.radio_button_checked_rounded
-                          : Icons.radio_button_off_rounded,
-                      color: _exportFormat == fmt
-                          ? WoodTokens.accentTerracotta
-                          : WoodTokens.subtleInkFor(skin),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(fmt.label, style: theme.textTheme.titleMedium),
-                          Text(fmt.subtitle, style: theme.textTheme.bodySmall),
-                        ],
+                  child: GestureDetector(
+                    onTap: () => setState(() => _exportFormat = fmt),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: cardColor,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: selected
+                              ? WoodTokens.accentTerracotta
+                              : borderColor,
+                          width: selected ? 1.8 : 1,
+                        ),
+                      ),
+                      child: Text(
+                        '.${fmt.extension.toUpperCase()}',
+                        style: TextStyle(
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                          color: selected ? WoodTokens.accentTerracotta : null,
+                        ),
                       ),
                     ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-          const SizedBox(height: 14),
-          Text('2. 自由勾选导出内容', style: theme.textTheme.titleMedium),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 16),
+          Text('范围', style: theme.textTheme.bodySmall),
           const SizedBox(height: 8),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             decoration: BoxDecoration(
               color: cardColor,
               borderRadius: BorderRadius.circular(16),
@@ -1106,14 +1085,14 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                   dense: true,
                   activeColor: WoodTokens.accentTerracotta,
                   value: _includeCover,
-                  title: const Text('包含封面与作品简介'),
+                  title: const Text('封面与简介'),
                   onChanged: (v) => setState(() => _includeCover = v ?? true),
                 ),
                 CheckboxListTile(
                   dense: true,
                   activeColor: WoodTokens.accentTerracotta,
                   value: _includeCodex,
-                  title: Text('包含故事设定本（共 ${codex.length} 条）'),
+                  title: Text('设定 · ${codex.length} 条'),
                   onChanged: (v) => setState(() => _includeCodex = v ?? true),
                 ),
                 if (_includeCodex && codex.isNotEmpty)
@@ -1141,12 +1120,12 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                       }).toList(),
                     ),
                   ),
-                const Divider(height: 1),
+                Divider(height: 1, color: borderColor),
                 CheckboxListTile(
                   dense: true,
                   activeColor: WoodTokens.accentTerracotta,
                   value: _exportAllChapters,
-                  title: Text('导出全部正文故事章节（共 ${chapters.length} 章）'),
+                  title: Text('全部章节 · ${chapters.length} 章'),
                   onChanged: (v) {
                     setState(() {
                       _exportAllChapters = v ?? true;
@@ -1185,8 +1164,8 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
             ),
           ),
           if (_exportFormat != ExportFormat.txt) ...[
-            const SizedBox(height: 14),
-            Text('3. 排版风格设置', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 16),
+            Text('样式', style: theme.textTheme.bodySmall),
             const SizedBox(height: 8),
             Container(
               padding: const EdgeInsets.all(14),
@@ -1203,13 +1182,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                     contentPadding: EdgeInsets.zero,
                     activeTrackColor: WoodTokens.accentTerracotta,
                     value: _preserveRichStyles,
-                    title: const Text('保留编辑器内的彩色批注与局部字号'),
-                    subtitle: Text(
-                      _preserveRichStyles
-                          ? '当前：原样典藏版（完整保留颜色、粗体与高亮）'
-                          : '当前：纯净交稿版（自动转为标准黑字排版，不影响原稿）',
-                      style: theme.textTheme.bodySmall,
-                    ),
+                    title: const Text('保留文字颜色与局部字号'),
                     onChanged: (v) => setState(() => _preserveRichStyles = v),
                   ),
                   if (_exportFormat == ExportFormat.pdf)
@@ -1218,16 +1191,10 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                       contentPadding: EdgeInsets.zero,
                       activeTrackColor: WoodTokens.accentTerracotta,
                       value: _pdfWarmPaper,
-                      title: const Text('PDF 使用燕麦奶油暖纸底色'),
-                      subtitle: Text(
-                        _pdfWarmPaper ? '适合手机/平板通读赏阅' : '纯白底色，最适合直接打印',
-                        style: theme.textTheme.bodySmall,
-                      ),
+                      title: const Text('PDF 奶油纸底色'),
                       onChanged: (v) => setState(() => _pdfWarmPaper = v),
                     ),
                   const SizedBox(height: 8),
-                  Text('导出主字体', style: theme.textTheme.bodySmall),
-                  const SizedBox(height: 6),
                   Wrap(
                     spacing: 8,
                     children: EditorFontFamily.values.map((f) {
@@ -1243,7 +1210,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                   Row(
                     children: [
                       Text(
-                        '基础字号 ${_exportFontSize.round()} pt',
+                        '字号 ${_exportFontSize.round()} pt',
                         style: theme.textTheme.bodySmall,
                       ),
                       Expanded(
@@ -1265,7 +1232,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
           const SizedBox(height: 20),
           SizedBox(
             width: double.infinity,
-            child: FilledButton.icon(
+            child: FilledButton(
               style: FilledButton.styleFrom(
                 backgroundColor: WoodTokens.accentTerracotta,
                 foregroundColor: Colors.white,
@@ -1277,7 +1244,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
               onPressed: _isExporting
                   ? null
                   : () => _runExport(book, volumes, chapters, codex),
-              icon: _isExporting
+              child: _isExporting
                   ? const SizedBox(
                       width: 18,
                       height: 18,
@@ -1286,11 +1253,13 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                         color: Colors.white,
                       ),
                     )
-                  : const Icon(Icons.file_download_outlined),
-              label: Text(
-                _isExporting ? '正在离线排版生成中…' : '立即离线生成 ${_exportFormat.extension.toUpperCase()}',
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-              ),
+                  : Text(
+                      '导出 ${_exportFormat.extension.toUpperCase()}',
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
             ),
           ),
         ],

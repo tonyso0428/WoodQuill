@@ -8,7 +8,14 @@ import '../codex/codex_editor_screen.dart';
 import '../editor/paper_editor_screen.dart';
 
 class GlobalSearchScreen extends ConsumerStatefulWidget {
-  const GlobalSearchScreen({super.key});
+  const GlobalSearchScreen({
+    super.key,
+    this.bookId,
+    this.bookTitle,
+  });
+
+  final String? bookId;
+  final String? bookTitle;
 
   @override
   ConsumerState<GlobalSearchScreen> createState() => _GlobalSearchScreenState();
@@ -31,7 +38,10 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
       return;
     }
     setState(() => _searching = true);
-    final res = await ref.read(repositoryProvider).globalSearch(q);
+    final res = await ref.read(repositoryProvider).globalSearch(
+          q,
+          bookId: widget.bookId,
+        );
     if (mounted) {
       setState(() {
         _hits = res;
@@ -44,6 +54,7 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
     final repo = ref.read(repositoryProvider);
     final book = await repo.getBookById(hit.bookId);
     if (book == null || !mounted) return;
+    final query = _ctrl.text.trim();
 
     if (hit.type == 'chapter') {
       final chapter = await repo.getChapterById(hit.targetId);
@@ -51,7 +62,11 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
         Navigator.push(
           context,
           MaterialPageRoute(
-            builder: (_) => PaperEditorScreen(book: book, chapter: chapter),
+            builder: (_) => PaperEditorScreen(
+              book: book,
+              chapter: chapter,
+              initialSearchQuery: query,
+            ),
           ),
         );
       }
@@ -71,10 +86,58 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
     }
   }
 
+  Widget _buildHighlightedSnippet(String snippet, String query, TextStyle? base) {
+    if (query.isEmpty) {
+      return Text(
+        snippet,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: base,
+      );
+    }
+    final lowerSnippet = snippet.toLowerCase();
+    final lowerQuery = query.toLowerCase();
+    final spans = <TextSpan>[];
+    var start = 0;
+
+    while (true) {
+      final idx = lowerSnippet.indexOf(lowerQuery, start);
+      if (idx < 0) {
+        if (start < snippet.length) {
+          spans.add(TextSpan(text: snippet.substring(start), style: base));
+        }
+        break;
+      }
+      if (idx > start) {
+        spans.add(TextSpan(text: snippet.substring(start, idx), style: base));
+      }
+      spans.add(
+        TextSpan(
+          text: snippet.substring(idx, idx + query.length),
+          style: base?.copyWith(
+            color: WoodTokens.accentTerracotta,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      );
+      start = idx + query.length;
+    }
+
+    return RichText(
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      text: TextSpan(children: spans),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final skin = ref.watch(appSettingsProvider).paperSkin;
     final theme = Theme.of(context);
+    final query = _ctrl.text.trim();
+    final hint = widget.bookTitle != null
+        ? '在《${widget.bookTitle}》中搜索…'
+        : '搜索文章与设定…';
 
     return PaperBackground(
       skin: skin,
@@ -88,9 +151,18 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
               controller: _ctrl,
               autofocus: true,
               onChanged: _search,
-              decoration: const InputDecoration(
-                hintText: '跨全书搜索章节内容、角色名、设定…',
-                prefixIcon: Icon(Icons.search_rounded, size: 20),
+              decoration: InputDecoration(
+                hintText: hint,
+                prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                suffixIcon: query.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                        onPressed: () {
+                          _ctrl.clear();
+                          _search('');
+                        },
+                      )
+                    : null,
                 isDense: true,
               ),
             ),
@@ -101,9 +173,7 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
             : _hits.isEmpty
                 ? Center(
                     child: Text(
-                      _ctrl.text.trim().isEmpty
-                          ? '输入关键词，即时检索所有作品的正文与设定本'
-                          : '没有找到包含「${_ctrl.text.trim()}」的内容',
+                      query.isEmpty ? '输入关键词查找文字' : '没有找到「$query」',
                       style: theme.textTheme.bodySmall,
                     ),
                   )
@@ -156,21 +226,23 @@ class _GlobalSearchScreenState extends ConsumerState<GlobalSearchScreen> {
                                   Expanded(
                                     child: Text(
                                       hit.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: theme.textTheme.titleMedium,
                                     ),
                                   ),
-                                  Text(
-                                    '《${hit.bookTitle}》',
-                                    style: theme.textTheme.bodySmall,
-                                  ),
+                                  if (widget.bookId == null)
+                                    Text(
+                                      hit.bookTitle,
+                                      style: theme.textTheme.bodySmall,
+                                    ),
                                 ],
                               ),
                               const SizedBox(height: 6),
-                              Text(
+                              _buildHighlightedSnippet(
                                 hit.snippet,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall,
+                                query,
+                                theme.textTheme.bodySmall,
                               ),
                             ],
                           ),

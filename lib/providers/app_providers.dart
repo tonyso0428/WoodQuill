@@ -93,3 +93,24 @@ final dailyStatsProvider = FutureProvider<List<DailyStat>>((ref) async {
   ref.watch(dataRefreshTickProvider);
   return ref.watch(repositoryProvider).getRecentDailyStats(days: 14);
 });
+
+final clipboxBookProvider =
+    FutureProvider.family<List<ClipboxItem>, String>((ref, bookId) async {
+  ref.watch(dataRefreshTickProvider);
+  return ref.watch(repositoryProvider).getClipboxItems(bookId);
+});
+
+final clipboxChapterProvider =
+    FutureProvider.family<List<ClipboxItem>, ({String bookId, String chapterId})>(
+        (ref, key) async {
+  ref.watch(dataRefreshTickProvider);
+  return ref
+      .watch(repositoryProvider)
+      .getClipboxItems(key.bookId, chapterId: key.chapterId);
+});
+
+final chapterVersionsProvider =
+    FutureProvider.family<List<ChapterVersion>, String>((ref, chapterId) async {
+  ref.watch(dataRefreshTickProvider);
+  return ref.watch(repositoryProvider).getChapterVersions(chapterId);
+});
