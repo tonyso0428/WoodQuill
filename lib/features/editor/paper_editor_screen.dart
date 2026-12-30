@@ -33,8 +33,13 @@ class PaperEditorScreen extends ConsumerStatefulWidget {
 class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  final GlobalKey _scrollViewportKey = GlobalKey();
+  final GlobalKey _bodyFieldKey = GlobalKey();
+  final ScrollController _editorScrollCtrl = ScrollController();
   final FocusNode _bodyFocusNode = FocusNode();
+  final FocusNode _findFocusNode = FocusNode();
   final TextEditingController _findCtrl = TextEditingController();
+  bool _updatingSearchHighlight = false;
 
   late TextEditingController _titleController;
   late WoodQuillRichController _richController;
@@ -122,7 +127,9 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     _titleController.dispose();
     _richController.dispose();
     _findCtrl.dispose();
+    _editorScrollCtrl.dispose();
     _bodyFocusNode.dispose();
+    _findFocusNode.dispose();
     super.dispose();
   }
 
@@ -496,12 +503,30 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
   }
 
   // ---------------------------------------------------------------------------
-  // In-chapter Find
+  // In-chapter Find (focus-safe visual highlights + pixel-exact auto-scroll)
   // ---------------------------------------------------------------------------
+
+  void _updateSearchHighlightsSafely(
+    List<int> offsets,
+    int queryLen,
+    int activeIdx,
+  ) {
+    _updatingSearchHighlight = true;
+    try {
+      if (offsets.isEmpty || queryLen <= 0) {
+        _richController.clearSearchHighlights();
+      } else {
+        _richController.setSearchHighlights(offsets, queryLen, activeIdx);
+      }
+    } finally {
+      _updatingSearchHighlight = false;
+    }
+  }
 
   void _runInChapterFind(String rawQuery, {bool jumpToFirst = false}) {
     final q = rawQuery.trim();
     if (q.isEmpty) {
+      _updateSearchHighlightsSafely(const [], 0, -1);
       setState(() {
         _matchOffsets = const [];
         _activeMatchIndex = -1;
@@ -520,19 +545,27 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
       pos = idx + lowerQ.length;
     }
 
+    int nextActive;
+    if (offsets.isEmpty) {
+      nextActive = -1;
+    } else if (jumpToFirst ||
+        _activeMatchIndex < 0 ||
+        _activeMatchIndex >= offsets.length) {
+      nextActive = 0;
+    } else {
+      nextActive = _activeMatchIndex;
+    }
+
+    _updateSearchHighlightsSafely(offsets, q.length, nextActive);
     setState(() {
       _matchOffsets = offsets;
-      if (offsets.isEmpty) {
-        _activeMatchIndex = -1;
-      } else if (jumpToFirst ||
-          _activeMatchIndex < 0 ||
-          _activeMatchIndex >= offsets.length) {
-        _activeMatchIndex = 0;
-      }
+      _activeMatchIndex = nextActive;
     });
 
-    if (offsets.isNotEmpty && _activeMatchIndex >= 0) {
-      _selectMatchAt(_activeMatchIndex, q.length);
+    if (offsets.isNotEmpty && nextActive >= 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _scrollToMatchAt(nextActive);
+      });
     }
   }
 
@@ -541,18 +574,69 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
     if (_matchOffsets.isEmpty || q.isEmpty) return;
     final next = (_activeMatchIndex + delta) % _matchOffsets.length;
     final wrapped = next < 0 ? _matchOffsets.length - 1 : next;
+    _updateSearchHighlightsSafely(_matchOffsets, q.length, wrapped);
     setState(() => _activeMatchIndex = wrapped);
-    _selectMatchAt(wrapped, q.length);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToMatchAt(wrapped);
+    });
   }
 
-  void _selectMatchAt(int matchIdx, int queryLen) {
-    if (matchIdx < 0 || matchIdx >= _matchOffsets.length) return;
-    final start = _matchOffsets[matchIdx];
-    final end = (start + queryLen).clamp(0, _richController.text.length);
-    _bodyFocusNode.requestFocus();
-    _richController.selection = TextSelection(
-      baseOffset: start,
-      extentOffset: end,
+  void _scrollToMatchAt(int matchIdx) {
+    if (!mounted ||
+        matchIdx < 0 ||
+        matchIdx >= _matchOffsets.length ||
+        !_editorScrollCtrl.hasClients) {
+      return;
+    }
+    final start = _matchOffsets[matchIdx].clamp(0, _richController.text.length);
+    final bodyBox =
+        _bodyFieldKey.currentContext?.findRenderObject() as RenderBox?;
+    final viewportBox =
+        _scrollViewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (bodyBox == null || viewportBox == null || !bodyBox.hasSize) return;
+
+    final settings = ref.read(appSettingsProvider);
+    final ink = WoodTokens.inkFor(settings.paperSkin);
+    final baseStyle = TextStyle(
+      fontFamily: _fontFamily.flutterFamily,
+      fontSize: _fontSize,
+      color: ink,
+      height: settings.editorLineHeight,
+      letterSpacing: 0.3,
+    );
+
+    final span = _richController.buildTextSpan(
+      context: context,
+      style: baseStyle,
+      withComposing: false,
+    );
+    final painter = TextPainter(
+      text: span,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: bodyBox.size.width);
+
+    final caretOffset =
+        painter.getOffsetForCaret(TextPosition(offset: start), Rect.zero);
+    painter.dispose();
+
+    // Compute exact scroll offset of bodyField top relative to the scroll viewport
+    final bodyGlobalY = bodyBox.localToGlobal(Offset.zero).dy;
+    final viewportGlobalY = viewportBox.localToGlobal(Offset.zero).dy;
+    final bodyTopInScroll =
+        (bodyGlobalY - viewportGlobalY) + _editorScrollCtrl.offset;
+
+    final matchYInScroll = bodyTopInScroll + caretOffset.dy;
+    final viewportHeight = viewportBox.size.height;
+    final targetOffset = (matchYInScroll - viewportHeight * 0.32).clamp(
+      _editorScrollCtrl.position.minScrollExtent,
+      _editorScrollCtrl.position.maxScrollExtent,
+    );
+
+    _editorScrollCtrl.animateTo(
+      targetOffset,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
     );
   }
 
@@ -561,6 +645,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
   // ---------------------------------------------------------------------------
 
   void _onRichControllerChanged() {
+    if (_updatingSearchHighlight) return;
     final settings = ref.read(appSettingsProvider);
     final newText = _richController.text;
 
@@ -1195,8 +1280,14 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                     if (!_showFindBar) {
                       _matchOffsets = const [];
                       _activeMatchIndex = -1;
+                      _updateSearchHighlightsSafely(const [], 0, -1);
                     }
                   });
+                  if (_showFindBar) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _findFocusNode.requestFocus();
+                    });
+                  }
                 },
               ),
               IconButton(
@@ -1309,7 +1400,9 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
               Divider(height: 1, color: WoodTokens.dividerFor(skin)),
               if (_showFindBar) _buildInChapterFindBar(skin, theme),
               Expanded(
+                key: _scrollViewportKey,
                 child: SingleChildScrollView(
+                  controller: _editorScrollCtrl,
                   padding: const EdgeInsets.fromLTRB(22, 18, 22, 100),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -1336,6 +1429,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
                       ),
                       const SizedBox(height: 14),
                       TextField(
+                        key: _bodyFieldKey,
                         focusNode: _bodyFocusNode,
                         controller: _richController,
                         maxLines: null,
@@ -1428,8 +1522,11 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
           Expanded(
             child: TextField(
               controller: _findCtrl,
+              focusNode: _findFocusNode,
               autofocus: widget.initialSearchQuery == null,
+              textInputAction: TextInputAction.search,
               onChanged: (v) => _runInChapterFind(v, jumpToFirst: true),
+              onSubmitted: (_) => _stepMatch(1),
               style: const TextStyle(fontSize: 13.5),
               decoration: const InputDecoration(
                 hintText: '在当前章节中查找…',
@@ -1460,6 +1557,7 @@ class _PaperEditorScreenState extends ConsumerState<PaperEditorScreen>
             tooltip: '关闭',
             icon: const Icon(Icons.close_rounded, size: 19),
             onPressed: () {
+              _updateSearchHighlightsSafely(const [], 0, -1);
               setState(() {
                 _showFindBar = false;
                 _findCtrl.clear();

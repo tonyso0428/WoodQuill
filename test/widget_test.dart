@@ -971,6 +971,45 @@ void main() {
       expect(asset!.urls.length, 2);
       expect(asset.sha256, 'abc123');
     });
+
+    testWidgets('WoodQuillRichController highlights active and secondary search matches without mutating text or selection', (tester) async {
+      final ctrl = WoodQuillRichController(
+        initialRuns: const [RichTextRun(text: '今天晚上很安静，明天晚上也会下雨。')],
+      );
+      ctrl.selection = const TextSelection.collapsed(offset: 0);
+      // Matches for "晚上" at offsets 2 and 10; active index = 1 (second match)
+      ctrl.setSearchHighlights(const [2, 10], 2, 1);
+
+      late TextSpan built;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) {
+              built = ctrl.buildTextSpan(
+                context: context,
+                style: const TextStyle(fontSize: 16),
+                withComposing: false,
+              );
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+
+      expect(ctrl.text, '今天晚上很安静，明天晚上也会下雨。');
+      expect(ctrl.selection, const TextSelection.collapsed(offset: 0));
+      final spans = built.children!.cast<TextSpan>();
+      final matchSpans = spans.where((s) => s.text == '晚上').toList();
+      expect(matchSpans.length, 2);
+      // First match uses soft amber tint, second (active) uses vivid terracotta + white text
+      expect(matchSpans[0].style?.backgroundColor, isNotNull);
+      expect(matchSpans[1].style?.backgroundColor, const Color(0xFFC96F53));
+      expect(matchSpans[1].style?.color, Colors.white);
+
+      ctrl.clearSearchHighlights();
+      expect(ctrl.text, '今天晚上很安静，明天晚上也会下雨。');
+      ctrl.dispose();
+    });
   });
 }
 

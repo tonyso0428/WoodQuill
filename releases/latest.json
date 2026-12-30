@@ -1,22 +1,22 @@
 {
-  "versionName": "1.5.0",
-  "buildNumber": 6,
-  "releaseDate": "2026-12-28",
+  "versionName": "1.5.1",
+  "buildNumber": 7,
+  "releaseDate": "2026-12-30",
   "changelog": [
-    "重做 3D 图书馆书脊阵列：全排整齐展示编号与正立竖排书脊标题，当前书轻抽出同时呈现封面与书脊",
-    "升级封面边缘主色调采样，并自动静默回填旧封面主色调至书脊与封底",
-    "修复 3D 模式下右下角「新建故事」遮挡操作按钮，以及顶部分类栏裁切问题",
-    "新增应用内自动提示更新、多线路高速下载、SHA-256 校验与直接覆盖安装"
+    "修复文中搜索输入抢焦点导致误替换正文的问题，所有命中词以柔金色高亮、当前项以暖陶色高亮",
+    "修复文中搜索上下定位不滚动画面，现自动平滑滚动至当前命中行",
+    "导出取消「全部章节」后默认全部不勾选（支持一键全选/清空与空选保护），方便只选单章导出",
+    "修复章节列表拖拽排序时整页闪白刷新与拖拽白色底框问题，拖拽排序全程无闪烁"
   ],
   "apks": {
     "arm64-v8a": {
-      "fileName": "WoodQuill-v1.5.0-arm64-v8a.apk",
+      "fileName": "WoodQuill-v1.5.1-arm64-v8a.apk",
       "sizeBytes": 55088356,
-      "sha256": "8a195a42e701d5c1d1a0ac9bd6ced1e737ab49313ff49fd8bb0746c393edcbc7",
+      "sha256": "8f51612ad139bad16d96b746d0814159af7202880417167bdee43499fd471f19",
       "urls": [
-        "https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/WoodQuill-v1.5.0-arm64-v8a.apk",
-        "https://ghfast.top/https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/WoodQuill-v1.5.0-arm64-v8a.apk",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/WoodQuill-v1.5.0-arm64-v8a.apk"
+        "https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/WoodQuill-v1.5.1-arm64-v8a.apk",
+        "https://ghfast.top/https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/WoodQuill-v1.5.1-arm64-v8a.apk",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/WoodQuill-v1.5.1-arm64-v8a.apk"
       ]
     }
   }

@@ -297,6 +297,11 @@ class WoodQuillRichController extends TextEditingController {
   RichRunStyle? _pendingTypingStyle;
   bool _internalUpdate = false;
 
+  // Non-destructive visual search highlights (never steals focus or mutates text/selection)
+  List<int> _searchMatchOffsets = const [];
+  int _searchMatchLength = 0;
+  int _activeSearchMatchIndex = -1;
+
   final List<_EditorHistoryEntry> _history = [];
   int _historyIndex = -1;
   static const int _maxHistory = 80;
@@ -305,6 +310,21 @@ class WoodQuillRichController extends TextEditingController {
 
   bool get canUndo => _historyIndex > 0;
   bool get canRedo => _historyIndex >= 0 && _historyIndex < _history.length - 1;
+
+  void setSearchHighlights(List<int> offsets, int matchLength, int activeIndex) {
+    _searchMatchOffsets = List<int>.unmodifiable(offsets);
+    _searchMatchLength = matchLength;
+    _activeSearchMatchIndex = activeIndex;
+    notifyListeners();
+  }
+
+  void clearSearchHighlights() {
+    if (_searchMatchOffsets.isEmpty && _searchMatchLength == 0) return;
+    _searchMatchOffsets = const [];
+    _searchMatchLength = 0;
+    _activeSearchMatchIndex = -1;
+    notifyListeners();
+  }
 
   String toDeltaJson() => RichDocument(_runs).toDeltaJson();
 
@@ -882,6 +902,8 @@ class WoodQuillRichController extends TextEditingController {
     final composing = value.composing;
     final hasComposing =
         withComposing && composing.isValid && !composing.isCollapsed;
+    final hasSearch =
+        _searchMatchOffsets.isNotEmpty && _searchMatchLength > 0;
 
     final children = <InlineSpan>[];
     var cursor = 0;
@@ -893,35 +915,89 @@ class WoodQuillRichController extends TextEditingController {
 
       final runTextStyle = run.style.toTextStyle(baseStyle, isDark: isDarkMode);
 
-      if (!hasComposing || runEnd <= composing.start || runStart >= composing.end) {
+      if (!hasComposing && !hasSearch) {
         children.add(TextSpan(text: run.text, style: runTextStyle));
         continue;
       }
 
-      // Split overlapping Android IME composing segment with underline
-      if (runStart < composing.start) {
+      // Collect all split boundaries within [runStart, runEnd]
+      final cutPoints = <int>{runStart, runEnd};
+      if (hasComposing && runEnd > composing.start && runStart < composing.end) {
+        cutPoints.add(composing.start.clamp(runStart, runEnd));
+        cutPoints.add(composing.end.clamp(runStart, runEnd));
+      }
+
+      final overlappingMatches = <({int start, int end, bool isActive})>[];
+      if (hasSearch) {
+        for (var i = 0; i < _searchMatchOffsets.length; i++) {
+          final mStart = _searchMatchOffsets[i];
+          final mEnd = mStart + _searchMatchLength;
+          if (mEnd <= runStart) continue;
+          if (mStart >= runEnd) break;
+          final clampedS = mStart.clamp(runStart, runEnd);
+          final clampedE = mEnd.clamp(runStart, runEnd);
+          if (clampedE > clampedS) {
+            cutPoints.add(clampedS);
+            cutPoints.add(clampedE);
+            overlappingMatches.add((
+              start: clampedS,
+              end: clampedE,
+              isActive: i == _activeSearchMatchIndex,
+            ));
+          }
+        }
+      }
+
+      if (cutPoints.length == 2 && overlappingMatches.isEmpty) {
+        final inComposing = hasComposing &&
+            runStart >= composing.start &&
+            runEnd <= composing.end;
         children.add(
           TextSpan(
-            text: run.text.substring(0, composing.start - runStart),
-            style: runTextStyle,
+            text: run.text,
+            style: inComposing
+                ? runTextStyle.copyWith(decoration: TextDecoration.underline)
+                : runTextStyle,
           ),
         );
+        continue;
       }
-      final compStart = (composing.start - runStart).clamp(0, run.text.length);
-      final compEnd = (composing.end - runStart).clamp(0, run.text.length);
-      if (compEnd > compStart) {
+
+      final sortedCuts = cutPoints.toList()..sort();
+      for (var c = 0; c < sortedCuts.length - 1; c++) {
+        final segStart = sortedCuts[c];
+        final segEnd = sortedCuts[c + 1];
+        if (segEnd <= segStart) continue;
+
+        var segStyle = runTextStyle;
+        if (hasComposing &&
+            segStart >= composing.start &&
+            segEnd <= composing.end) {
+          segStyle = segStyle.copyWith(decoration: TextDecoration.underline);
+        }
+
+        for (final m in overlappingMatches) {
+          if (segStart >= m.start && segEnd <= m.end) {
+            if (m.isActive) {
+              segStyle = segStyle.copyWith(
+                backgroundColor: const Color(0xFFC96F53),
+                color: Colors.white,
+              );
+            } else {
+              segStyle = segStyle.copyWith(
+                backgroundColor: isDarkMode
+                    ? const Color(0x66D99B43)
+                    : const Color(0x77F0C975),
+              );
+            }
+            break;
+          }
+        }
+
         children.add(
           TextSpan(
-            text: run.text.substring(compStart, compEnd),
-            style: runTextStyle.copyWith(decoration: TextDecoration.underline),
-          ),
-        );
-      }
-      if (runEnd > composing.end) {
-        children.add(
-          TextSpan(
-            text: run.text.substring(composing.end - runStart),
-            style: runTextStyle,
+            text: run.text.substring(segStart - runStart, segEnd - runStart),
+            style: segStyle,
           ),
         );
       }

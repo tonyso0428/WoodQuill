@@ -13,8 +13,8 @@ import '../data/local/app_database.dart';
 
 /// Current compiled fallback version metadata (overridden at runtime on Android
 /// by `PackageManager` via `com.woodquill/app_updater`).
-const String kFallbackAppVersionName = '1.5.0';
-const int kFallbackAppBuildNumber = 6;
+const String kFallbackAppVersionName = '1.5.1';
+const int kFallbackAppBuildNumber = 7;
 
 const List<String> kUpdateManifestUrls = [
   'https://raw.githubusercontent.com/tonyso0428/WoodQuill/main/releases/latest.json',

@@ -40,6 +40,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
   // Multi-chapter merge state (preserves click order)
   bool _isMergeMode = false;
   final List<String> _mergeChapterIds = [];
+  List<Chapter>? _optimisticChapters;
 
   ExportFormat _exportFormat = ExportFormat.docx;
   bool _includeCover = true;
@@ -315,6 +316,12 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     List<CodexEntry> codexEntries,
   ) async {
     if (_isExporting) return;
+    if (!_exportAllChapters && _selectedChapterIds.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先选择至少一个章节')),
+      );
+      return;
+    }
     setState(() => _isExporting = true);
     try {
       final options = ExportOptions(
@@ -446,32 +453,48 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
     final codexAsync = ref.watch(codexEntriesProvider(widget.bookId));
     final theme = Theme.of(context);
 
-    return PaperBackground(
-      skin: skin,
-      child: bookAsync.when(
-        loading: () => const Scaffold(
-          backgroundColor: Colors.transparent,
-          body: Center(child: CircularProgressIndicator()),
-        ),
-        error: (e, _) => Scaffold(
+    final book = bookAsync.valueOrNull;
+    if (book == null) {
+      if (bookAsync.isLoading) {
+        return PaperBackground(
+          skin: skin,
+          child: const Scaffold(
+            backgroundColor: Colors.transparent,
+            body: Center(child: CircularProgressIndicator()),
+          ),
+        );
+      }
+      if (bookAsync.hasError) {
+        return PaperBackground(
+          skin: skin,
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            appBar: AppBar(),
+            body: Center(child: Text('加载失败：${bookAsync.error}')),
+          ),
+        );
+      }
+      return PaperBackground(
+        skin: skin,
+        child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(),
-          body: Center(child: Text('加载失败：$e')),
+          body: const Center(child: Text('未找到该作品')),
         ),
-        data: (book) {
-          if (book == null) {
-            return Scaffold(
-              backgroundColor: Colors.transparent,
-              appBar: AppBar(),
-              body: const Center(child: Text('未找到该作品')),
-            );
-          }
+      );
+    }
 
-          final volumes = volumesAsync.valueOrNull ?? const <Volume>[];
-          final chapters = chaptersAsync.valueOrNull ?? const <Chapter>[];
-          final codex = codexAsync.valueOrNull ?? const <CodexEntry>[];
+    final volumes = volumesAsync.valueOrNull ?? const <Volume>[];
+    final loadedChapters = chaptersAsync.valueOrNull ?? const <Chapter>[];
+    final chapters = (_optimisticChapters != null &&
+            _optimisticChapters!.length == loadedChapters.length)
+        ? _optimisticChapters!
+        : loadedChapters;
+    final codex = codexAsync.valueOrNull ?? const <CodexEntry>[];
 
-          return Scaffold(
+    return PaperBackground(
+      skin: skin,
+      child: Scaffold(
             backgroundColor: Colors.transparent,
             appBar: AppBar(
               title: Text(book.title),
@@ -635,9 +658,7 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                 ),
               ],
             ),
-          );
-        },
-      ),
+          ),
     );
   }
 
@@ -953,15 +974,30 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                   : ReorderableListView.builder(
                       padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
                       itemCount: chapters.length,
+                      proxyDecorator: (child, index, animation) {
+                        return Material(
+                          color: Colors.transparent,
+                          elevation: 6,
+                          shadowColor: Colors.black.withValues(alpha: 0.22),
+                          borderRadius: BorderRadius.circular(15),
+                          child: child,
+                        );
+                      },
                       onReorder: (oldIndex, newIndex) async {
                         if (newIndex > oldIndex) newIndex--;
+                        if (oldIndex == newIndex) return;
                         final reordered = List<Chapter>.from(chapters);
                         final item = reordered.removeAt(oldIndex);
                         reordered.insert(newIndex, item);
+                        setState(() => _optimisticChapters = reordered);
                         await ref
                             .read(repositoryProvider)
                             .reorderChapters(book.id, reordered);
-                        triggerDataRefresh(ref);
+                        final _ =
+                            await ref.refresh(chaptersProvider(book.id).future);
+                        if (mounted) {
+                          setState(() => _optimisticChapters = null);
+                        }
                       },
                       itemBuilder: (_, i) {
                         final ch = chapters[i];
@@ -1533,8 +1569,8 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                   onChanged: (v) {
                     setState(() {
                       _exportAllChapters = v ?? true;
-                      if (!_exportAllChapters && _selectedChapterIds.isEmpty) {
-                        _selectedChapterIds.addAll(chapters.map((c) => c.id));
+                      if (!_exportAllChapters) {
+                        _selectedChapterIds.clear();
                       }
                     });
                   },
@@ -1542,26 +1578,72 @@ class _WorkStudioScreenState extends ConsumerState<WorkStudioScreen>
                 if (!_exportAllChapters && chapters.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: chapters.map((ch) {
-                        final sel = _selectedChapterIds.contains(ch.id);
-                        return FilterChip(
-                          label: Text(ch.title, style: const TextStyle(fontSize: 12)),
-                          selected: sel,
-                          selectedColor: WoodTokens.accentTerracottaSoft,
-                          onSelected: (on) {
-                            setState(() {
-                              if (on) {
-                                _selectedChapterIds.add(ch.id);
-                              } else {
-                                _selectedChapterIds.remove(ch.id);
-                              }
-                            });
-                          },
-                        );
-                      }).toList(),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              '已选 ${_selectedChapterIds.length} / ${chapters.length} 章',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            const Spacer(),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  if (_selectedChapterIds.length ==
+                                      chapters.length) {
+                                    _selectedChapterIds.clear();
+                                  } else {
+                                    _selectedChapterIds
+                                      ..clear()
+                                      ..addAll(chapters.map((c) => c.id));
+                                  }
+                                });
+                              },
+                              child: Text(
+                                _selectedChapterIds.length == chapters.length
+                                    ? '清空'
+                                    : '全选',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: chapters.map((ch) {
+                            final sel = _selectedChapterIds.contains(ch.id);
+                            return FilterChip(
+                              label: Text(
+                                ch.title,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              selected: sel,
+                              selectedColor: WoodTokens.accentTerracottaSoft,
+                              onSelected: (on) {
+                                setState(() {
+                                  if (on) {
+                                    _selectedChapterIds.add(ch.id);
+                                  } else {
+                                    _selectedChapterIds.remove(ch.id);
+                                  }
+                                });
+                              },
+                            );
+                          }).toList(),
+                        ),
+                      ],
                     ),
                   ),
               ],
